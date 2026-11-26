@@ -37,6 +37,7 @@ import {
   validateAppsScriptExecUrl
 } from "../services/pairing";
 import {
+  STORAGE_KEYS,
   clearPwaSnapshotCache,
   fmtPct,
   fmtQty,
@@ -462,11 +463,13 @@ function renderHistoryChart(m) {
   if (!allPts.length) return;
 
   const pts = filterHistoryByDays(allPts, state.histDays);
+  if (!pts.length) return;
   document.getElementById("histSubTitle").textContent =
     `顯示 ${pts[0].date} 至 ${pts[pts.length - 1].date}（共 ${pts.length} 筆有效日紀錄，已自動略過 ${m.skippedNaCount} 筆 #N/A）`;
 
   const dpr = window.devicePixelRatio || 1;
   const rect = box.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
   canvas.width = rect.width * dpr;
   canvas.height = rect.height * dpr;
   const ctx = canvas.getContext("2d");
@@ -476,8 +479,9 @@ function renderHistoryChart(m) {
   const pad = { top: 16, right: 16, bottom: 28, left: 64 };
   const cw = W - pad.left - pad.right, ch = H - pad.top - pad.bottom;
 
-  const minVal = Math.min(...pts.map(p => p.us)) * 0.88;
-  const maxVal = Math.max(...pts.map(p => p.total)) * 1.04;
+  const allSeriesVals = pts.flatMap(p => [p.tw, p.us, p.total]);
+  const minVal = Math.max(0, Math.min(...allSeriesVals) * 0.88);
+  const maxVal = Math.max(Math.max(...allSeriesVals) * 1.04, minVal + 1000);
   const baseTotal = pts[0].total || 1;
   const xOf = (i) => pad.left + (pts.length === 1 ? cw / 2 : (i / (pts.length - 1)) * cw);
   const yOf = (v) => pad.top + ch - ((v - minVal) / (maxVal - minVal)) * ch;
@@ -518,11 +522,18 @@ function renderHistoryChart(m) {
     const tickCount = Math.min(5, pts.length);
     ctx.textAlign = "center";
     for (let t = 0; t < tickCount; t++) {
-      const idx = Math.round((t / (tickCount - 1)) * (pts.length - 1));
+      const idx = tickCount <= 1 ? 0 : Math.round((t / (tickCount - 1)) * (pts.length - 1));
       ctx.fillText(pts[idx].date.slice(5), xOf(idx), H - 6);
     }
 
     function drawSeries(key, stroke, fillTop) {
+      if (pts.length === 1) {
+        ctx.beginPath();
+        ctx.arc(xOf(0), yOf(pts[0][key]), key === "total" ? 4.5 : 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = stroke;
+        ctx.fill();
+        return;
+      }
       ctx.beginPath();
       pts.forEach((p, i) => {
         const x = xOf(i), y = yOf(p[key]);
@@ -572,7 +583,7 @@ function renderHistoryChart(m) {
   canvas.onmousemove = (e) => {
     const r = canvas.getBoundingClientRect();
     const mx = e.clientX - r.left;
-    const ratio = Math.max(0, Math.min(1, (mx - pad.left) / cw));
+    const ratio = cw > 0 ? Math.max(0, Math.min(1, (mx - pad.left) / cw)) : 0;
     const idx = Math.round(ratio * (pts.length - 1));
     const p = pts[idx];
     if (!p) return;
@@ -1599,6 +1610,8 @@ function renderXirrChart(res, activeBench) {
   canvas.onmouseleave = () => { tooltip.style.display = "none"; draw(null); };
 }
 
+let lastXirrChartData = null;
+
 function renderXirrPage(m) {
   if (!m) return;
   document.querySelectorAll("#xirrScopeGroup .seg-btn").forEach(b =>
@@ -1673,6 +1686,7 @@ function renderXirrPage(m) {
 
   document.getElementById("xirrChartTitle").textContent =
     `實際股票部位市值 vs. 同現金流買入「${bActive.label}」走勢`;
+  lastXirrChartData = { res, activeBench: bActive };
   renderXirrChart(res, bActive);
 
   // All 5 Benchmarks Table
@@ -2009,9 +2023,12 @@ function populateModalControls() {
         if (!price || price <= 0) { showToast("請先輸入大於 0 的當日成交股價"); return; }
         btn.disabled = true;
         btn.textContent = "寫入中...";
-        await executeWriteRequest("/api/fill-dca", "fillPendingDca", { rowNumber: rowNum, price });
-        btn.disabled = false;
-        btn.textContent = "寫入成交價";
+        try {
+          await executeWriteRequest("/api/fill-dca", "fillPendingDca", { rowNumber: rowNum, price });
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "寫入成交價";
+        }
       });
     });
   }
@@ -2312,24 +2329,33 @@ function openWriteModal(mode = "trade", preset = {}) {
   switchModalTab(mode);
 
   if (mode === "trade") {
-    if (!document.getElementById("fDate").value) document.getElementById("fDate").value = todayIsoStr();
-    if (preset.side === "賣出") {
-      state.tradeSide = "賣出";
+    document.getElementById("fDate").value = preset.date || todayIsoStr();
+    const targetSide = preset.side === "賣出" ? "賣出" : "買入";
+    state.tradeSide = targetSide;
+    if (targetSide === "賣出") {
       document.getElementById("btnSideSell").className = "side-btn active-sell";
       document.getElementById("btnSideBuy").className = "side-btn";
-    } else if (preset.side === "買入") {
-      state.tradeSide = "買入";
+    } else {
       document.getElementById("btnSideBuy").className = "side-btn active-buy";
       document.getElementById("btnSideSell").className = "side-btn";
     }
     if (preset.market) document.getElementById("fMarket").value = preset.market;
     if (preset.ticker) document.getElementById("fTicker").value = preset.ticker;
+
+    // Reset dirty fields from any previous open unless explicitly provided by preset
+    document.getElementById("fPrice").value =
+      preset.price !== undefined && preset.price !== null ? preset.price : "";
+    document.getElementById("fShares").value =
+      preset.shares !== undefined && preset.shares !== null ? preset.shares : "";
+    document.getElementById("fAmount").value =
+      preset.amount !== undefined && preset.amount !== null ? preset.amount : "";
+    document.getElementById("fNote").value = preset.note || "";
+    document.getElementById("fDisplayName").value = preset.displayName || "";
+    document.getElementById("fIsLeveraged2x").checked = Boolean(preset.isLeveraged2x);
+    state.amountManuallyEdited = Boolean(preset.amount !== undefined && preset.amount !== null && preset.amount !== "");
+
     syncTradeFormMarketAndSide();
-    if (preset.price !== undefined && preset.price !== "") {
-      document.getElementById("fPrice").value = preset.price;
-    }
-    if (preset.shares !== undefined && preset.shares !== "") {
-      document.getElementById("fShares").value = preset.shares;
+    if (preset.shares !== undefined && preset.shares !== "" && (preset.amount === undefined || preset.amount === "")) {
       state.amountManuallyEdited = false;
       autoComputeTradeFields("shares");
     }
@@ -2366,8 +2392,8 @@ async function executeWriteRequest(httpEndpoint, gasMethod, payload) {
     return new Promise((resolve) => {
       google.script.run
         .withSuccessHandler((res) => {
-          applyPayloadToState(res, `☁️ 已寫入並同步 ${formatShortSyncTime(res.updatedAt)}`);
           autoRefreshController.markSynced();
+          applyPayloadToState(res, `☁️ 已寫入並同步 ${formatShortSyncTime(res.updatedAt)}`);
           populateModalControls();
           showToast(res.message || "已成功寫入 Google Sheet！");
           resolve(true);
@@ -2385,8 +2411,8 @@ async function executeWriteRequest(httpEndpoint, gasMethod, payload) {
     try {
       const res = await callPwaCloudApi(gasMethod, payload);
       if (res && res.sheets) {
-        applyPayloadToState(res, `☁️ 已寫入並同步 ${formatShortSyncTime(res.updatedAt)}`);
         autoRefreshController.markSynced();
+        applyPayloadToState(res, `☁️ 已寫入並同步 ${formatShortSyncTime(res.updatedAt)}`);
         populateModalControls();
       }
       showToast((res && res.message) || "已成功寫入 Google Sheet！");
@@ -2409,11 +2435,11 @@ async function executeWriteRequest(httpEndpoint, gasMethod, payload) {
       return false;
     }
     if (data.sheets) {
+      autoRefreshController.markSynced();
       applyPayloadToState(
         data,
         `☁️ 已寫入並同步 ${formatShortSyncTime(data.updatedAt)}`
       );
-      autoRefreshController.markSynced();
       populateModalControls();
     }
     showToast(data.message || "已成功寫入 Google Sheet！");
@@ -2475,6 +2501,8 @@ function setSyncUiBusy(isBusy, reason = "manual") {
   }
 }
 
+let syncUiSeq = 0;
+
 async function syncLivePortfolio(reason = "manual") {
   const statusEl = document.getElementById("syncStatus");
   const mode = getRuntimeMode();
@@ -2492,17 +2520,29 @@ async function syncLivePortfolio(reason = "manual") {
     return { ok: false, fatal: true, error: "尚未設定雲端配對碼" };
   }
 
+  const startGen = autoRefreshController.getGeneration();
+  const isStale = () => autoRefreshController.getGeneration() !== startGen;
+  const myUiSeq = ++syncUiSeq;
+
   setSyncUiBusy(true, reason);
   try {
     if (mode === "gas") {
       return await new Promise((resolve) => {
         google.script.run
           .withSuccessHandler((res) => {
+            if (isStale()) {
+              resolve({ ok: false, error: "stale_sync_discarded" });
+              return;
+            }
             applyPayloadToState(res, `☁️ 已同步 ${formatShortSyncTime(res.updatedAt)}`);
             if (isManual) showToast("已從 Google Sheet 重新讀取最新數據");
             resolve({ ok: true });
           })
           .withFailureHandler((err) => {
+            if (isStale()) {
+              resolve({ ok: false, error: "stale_sync_discarded" });
+              return;
+            }
             const msg = (err && err.message) ? err.message : String(err);
             const fatal = msg.includes("UNAUTHORIZED_PWA_TOKEN");
             if (fatal) openPwaPairModal();
@@ -2521,10 +2561,16 @@ async function syncLivePortfolio(reason = "manual") {
     if (mode === "pwa") {
       try {
         const res = await callPwaCloudApi("getPortfolioPayload");
+        if (isStale()) {
+          return { ok: false, error: "stale_sync_discarded" };
+        }
         applyPayloadToState(res, `☁️ 已同步 ${formatShortSyncTime(res.updatedAt)}`);
         if (isManual) showToast("✅ 已從 Google Sheet 同步最新股價與帳務！");
         return { ok: true };
       } catch (err) {
+        if (isStale()) {
+          return { ok: false, error: "stale_sync_discarded" };
+        }
         const msg = (err && err.message) ? err.message : String(err);
         const fatal = err instanceof PwaCloudApiError && (err.isMissingConfig || err.isUnauthorized);
         state.lastPairingFailed = true;
@@ -2557,6 +2603,9 @@ async function syncLivePortfolio(reason = "manual") {
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      if (isStale()) {
+        return { ok: false, error: "stale_sync_discarded" };
+      }
       applyPayloadToState(
         data,
         `☁️ 已同步 ${formatShortSyncTime(data.updatedAt)}`
@@ -2566,12 +2615,17 @@ async function syncLivePortfolio(reason = "manual") {
       }
       return { ok: true };
     } catch (err) {
+      if (isStale()) {
+        return { ok: false, error: "stale_sync_discarded" };
+      }
       const msg = (err && err.message) ? err.message : String(err);
       if (isManual) showToast("同步失敗：" + msg);
       return { ok: false, fatal: false, error: msg };
     }
   } finally {
-    setSyncUiBusy(false, reason);
+    if (myUiSeq === syncUiSeq) {
+      setSyncUiBusy(false, reason);
+    }
   }
 }
 
@@ -2855,13 +2909,17 @@ document.getElementById("initCostForm").addEventListener("submit", async (e) => 
   const btn = document.getElementById("submitInitCostBtn");
   btn.disabled = true;
   btn.textContent = "寫入 Google Sheet 中...";
-  const ok = await executeWriteRequest("/api/initial-cost", "updateInitialCost", {
-    holdingName: h.name,
-    initQty: document.getElementById("icInitQty").value.trim(),
-    initAvgCost: costVal
-  });
-  btn.disabled = false;
-  btn.textContent = "✓ 儲存期初成本至 Google Sheet";
+  let ok = false;
+  try {
+    ok = await executeWriteRequest("/api/initial-cost", "updateInitialCost", {
+      holdingName: h.name,
+      initQty: document.getElementById("icInitQty").value.trim(),
+      initAvgCost: costVal
+    });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✓ 儲存期初成本至 Google Sheet";
+  }
   if (ok) closeWriteModal();
 });
 
@@ -2929,6 +2987,7 @@ document.getElementById("tradeForm").addEventListener("submit", async (e) => {
   btn.textContent = "寫入 Google Sheet 中...";
 
   const mkt = document.getElementById("fMarket").value;
+  const isTw = mkt === "TW";
   const payload = {
     market: mkt,
     side: state.tradeSide,
@@ -2938,18 +2997,22 @@ document.getElementById("tradeForm").addEventListener("submit", async (e) => {
     price: document.getElementById("fPrice").value.trim(),
     shares: document.getElementById("fShares").value.trim(),
     amount: document.getElementById("fAmount").value.trim(),
-    fee: document.getElementById("fFee").value.trim(),
-    note: document.getElementById("fNote").value.trim(),
-    useDcaFormula: document.getElementById("fUseDcaFormula").checked,
+    fee: isTw ? document.getElementById("fFee").value.trim() : "0",
+    note: isTw ? document.getElementById("fNote").value.trim() : "",
+    useDcaFormula: isTw && document.getElementById("fUseDcaFormula").checked,
     syncOverviewStatic: document.getElementById("fSyncStatic").checked,
     addToOverview: document.getElementById("fAddToOverview").checked,
     displayName: document.getElementById("fDisplayName").value.trim(),
     isLeveraged2x: document.getElementById("fIsLeveraged2x").checked
   };
 
-  const ok = await executeWriteRequest("/api/trade", "submitTrade", payload);
-  btn.disabled = false;
-  btn.textContent = "✓ 確認寫入 Google Sheet";
+  let ok = false;
+  try {
+    ok = await executeWriteRequest("/api/trade", "submitTrade", payload);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✓ 確認寫入 Google Sheet";
+  }
   if (ok) {
     document.getElementById("fPrice").value = "";
     document.getElementById("fShares").value = "";
@@ -2969,15 +3032,18 @@ document.getElementById("cashForm").addEventListener("submit", async (e) => {
   btn.textContent = "寫入中...";
 
   const noteVal = document.getElementById("cNote").value.trim();
-  const ok = await executeWriteRequest("/api/cash", "updateCashBalance", {
-    accountName: document.getElementById("cAccount").value,
-    amount: parseFloat(document.getElementById("cAmount").value),
-    note: noteVal,
-    updateNote: noteVal !== ""
-  });
-
-  btn.disabled = false;
-  btn.textContent = "✓ 更新現金餘額至 Google Sheet";
+  let ok = false;
+  try {
+    ok = await executeWriteRequest("/api/cash", "updateCashBalance", {
+      accountName: document.getElementById("cAccount").value,
+      amount: parseFloat(document.getElementById("cAmount").value),
+      note: noteVal,
+      updateNote: noteVal !== ""
+    });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✓ 更新現金餘額至 Google Sheet";
+  }
   if (ok) {
     document.getElementById("cAmount").value = "";
     document.getElementById("cNote").value = "";
@@ -3372,29 +3438,34 @@ window.addEventListener("keydown", (e) => {
 
 async function applyAndVerifyPairing(cfg) {
   setPwaPairError("");
-  savePwaConfig(cfg);
   if (getRuntimeMode() === "gas") {
+    savePwaConfig(cfg);
     closePwaPairModal();
     loadInitialData();
     return;
   }
   const statusEl = document.getElementById("syncStatus");
-  statusEl.textContent = "正在驗證配對碼並連線 Google Sheet...";
+  const prevStatusText = statusEl ? statusEl.textContent : "";
+  if (statusEl) statusEl.textContent = "正在驗證配對碼並連線 Google Sheet...";
   let res;
   try {
-    res = await callPwaCloudApi("getPortfolioPayload");
+    // Verify temporary candidate config BEFORE overwriting persisted localStorage credentials
+    res = await postPwaCloudApi(cfg, "getPortfolioPayload");
   } catch (err) {
     const msg = (err && err.message) ? err.message : String(err);
-    state.lastPairingFailed = true;
-    updatePwaModalUi();
-    statusEl.textContent = "雲端連線驗證失敗 · 請檢查設定";
+    if (statusEl) {
+      statusEl.textContent = hasPwaCloudBridge()
+        ? prevStatusText
+        : "雲端連線驗證失敗 · 請檢查設定";
+    }
     setPwaPairError(msg, cfg && cfg.apiUrl);
     showToast("驗證連線失敗：" + msg);
     return;
   }
   try {
-    applyPayloadToState(res, `☁️ 已同步 ${formatShortSyncTime(res.updatedAt)}`);
+    savePwaConfig(cfg);
     autoRefreshController.markSynced();
+    applyPayloadToState(res, `☁️ 已同步 ${formatShortSyncTime(res.updatedAt)}`);
     setPwaPairError("");
     document.getElementById("pwaPairCodeInput").value = "";
     closePwaPairModal();
@@ -3560,9 +3631,18 @@ document.getElementById("clearPwaConnBtn").addEventListener("click", () => {
   }
   savePwaConfig({ apiUrl: "", apiToken: "" });
   clearPwaSnapshotCache();
+  const localStore = typeof localStorage !== "undefined" ? localStorage : null;
+  safeStorageRemove(localStore, STORAGE_KEYS.CUSTOM_COSTS);
+  safeStorageRemove(localStore, STORAGE_KEYS.REBALANCE_TARGETS);
+  safeStorageRemove(localStore, STORAGE_KEYS.REPORT_EMAIL);
+  state.customCosts = {};
+  state.repConfig = { email: "", triggerEnabled: false };
+  state.rebTargets = { twPct: 50, usPct: 40, cashPct: 10, targetLev: 1.15, mode: "inflow", newCashTwd: null };
+  const repEmailEl = document.getElementById("repEmailInput");
+  if (repEmailEl) repEmailEl.value = "";
   autoRefreshController.reset();
   setPwaPairError("");
-  showToast("已清除此裝置的配對金鑰與本機快取快照");
+  showToast("已清除此裝置的配對金鑰、個人設定與本機快取快照");
   if (getRuntimeMode() === "pwa") {
     applyPayloadToState(
       buildDemoDashboardPayload(),
@@ -3626,10 +3706,17 @@ document.getElementById("clearPwaConnBtn").addEventListener("click", () => {
   });
 })();
 
+let resizeDebounceTimer = null;
 window.addEventListener("resize", () => {
-  if (!state.computed) return;
-  if (state.activePage === "overview") renderHistoryChart(state.computed);
-  else if (state.activePage === "xirr") renderXirrPage(state.computed);
+  clearTimeout(resizeDebounceTimer);
+  resizeDebounceTimer = setTimeout(() => {
+    if (!state.computed) return;
+    if (state.activePage === "overview") {
+      renderHistoryChart(state.computed);
+    } else if (state.activePage === "xirr" && lastXirrChartData) {
+      renderXirrChart(lastXirrChartData.res, lastXirrChartData.activeBench);
+    }
+  }, 150);
 });
 
 

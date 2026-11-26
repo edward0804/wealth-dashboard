@@ -45,6 +45,7 @@ export interface AutoRefreshController {
   dispose: () => void;
   isSyncing: () => boolean;
   getLastSuccessAt: () => number | null;
+  getGeneration: () => number;
 }
 
 export interface BrowserAutoRefreshBinding {
@@ -61,6 +62,17 @@ export interface BindBrowserAutoRefreshOptions {
 export function formatShortSyncTime(raw: unknown): string {
   const s = String(raw || "").trim();
   if (!s) return "剛剛";
+  // Convert ISO timestamps carrying explicit 'Z' or numeric UTC offset into local MM/DD HH:mm
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime())) {
+      const mo = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      const hr = String(d.getHours()).padStart(2, "0");
+      const mi = String(d.getMinutes()).padStart(2, "0");
+      return `${mo}/${day} ${hr}:${mi}`;
+    }
+  }
   const m = s.match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})/);
   if (m) {
     return `${m[2]}/${m[3]} ${m[4]}:${m[5]}`;
@@ -86,6 +98,7 @@ export function createAutoRefreshController(opts: AutoRefreshOptions): AutoRefre
   let pendingOnVisible = false;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
+  let generation = 0;
 
   const clearRetryTimer = () => {
     if (retryTimer !== null) {
@@ -95,6 +108,7 @@ export function createAutoRefreshController(opts: AutoRefreshOptions): AutoRefre
   };
 
   const markSynced = (timestampMs?: number) => {
+    generation += 1;
     clearRetryTimer();
     lastSuccessAt = timestampMs ?? now();
     lastFailed = false;
@@ -103,6 +117,8 @@ export function createAutoRefreshController(opts: AutoRefreshOptions): AutoRefre
   };
 
   const reset = () => {
+    generation += 1;
+    inFlight = null;
     clearRetryTimer();
     lastSuccessAt = null;
     lastFailed = false;
@@ -111,8 +127,32 @@ export function createAutoRefreshController(opts: AutoRefreshOptions): AutoRefre
   };
 
   const dispose = () => {
+    generation += 1;
     disposed = true;
+    inFlight = null;
     clearRetryTimer();
+  };
+
+  const scheduleRetryIfEligible = (reason: AutoRefreshReason, fatal: boolean, runGen: number) => {
+    if (
+      disposed ||
+      runGen !== generation ||
+      reason === "manual" ||
+      fatal ||
+      retryDelayMs <= 0 ||
+      consecutiveAutoRetries >= maxAutoRetries ||
+      !isVisible() ||
+      !isOnline()
+    ) {
+      return;
+    }
+    consecutiveAutoRetries += 1;
+    retryTimer = setTimeoutFn(() => {
+      retryTimer = null;
+      if (!disposed && runGen === generation) {
+        void trigger("retry");
+      }
+    }, retryDelayMs);
   };
 
   const shouldRun = (reason: AutoRefreshReason): boolean => {
@@ -169,9 +209,14 @@ export function createAutoRefreshController(opts: AutoRefreshOptions): AutoRefre
       consecutiveAutoRetries = 0;
     }
 
-    const task = (async (): Promise<AutoRefreshResult> => {
+    const runGen = generation;
+    let task: Promise<AutoRefreshResult> | null = null;
+    task = (async (): Promise<AutoRefreshResult> => {
       try {
         const res = await opts.runSync(reason);
+        if (disposed || runGen !== generation) {
+          return { ok: false, error: "stale_sync_discarded" };
+        }
         if (res && res.ok) {
           markSynced();
           return res;
@@ -182,42 +227,20 @@ export function createAutoRefreshController(opts: AutoRefreshOptions): AutoRefre
           error: res?.error
         };
         lastFailed = true;
-        if (
-          !disposed &&
-          reason !== "manual" &&
-          !failRes.fatal &&
-          retryDelayMs > 0 &&
-          consecutiveAutoRetries < maxAutoRetries &&
-          isVisible() &&
-          isOnline()
-        ) {
-          consecutiveAutoRetries += 1;
-          retryTimer = setTimeoutFn(() => {
-            retryTimer = null;
-            void trigger("retry");
-          }, retryDelayMs);
-        }
+        scheduleRetryIfEligible(reason, Boolean(failRes.fatal), runGen);
         return failRes;
       } catch (err) {
+        if (disposed || runGen !== generation) {
+          return { ok: false, error: "stale_sync_discarded" };
+        }
         const msg = err instanceof Error ? err.message : String(err || "Unknown sync error");
         lastFailed = true;
-        if (
-          !disposed &&
-          reason !== "manual" &&
-          retryDelayMs > 0 &&
-          consecutiveAutoRetries < maxAutoRetries &&
-          isVisible() &&
-          isOnline()
-        ) {
-          consecutiveAutoRetries += 1;
-          retryTimer = setTimeoutFn(() => {
-            retryTimer = null;
-            void trigger("retry");
-          }, retryDelayMs);
-        }
+        scheduleRetryIfEligible(reason, false, runGen);
         return { ok: false, error: msg };
       } finally {
-        inFlight = null;
+        if (inFlight === task) {
+          inFlight = null;
+        }
       }
     })();
 
@@ -231,7 +254,8 @@ export function createAutoRefreshController(opts: AutoRefreshOptions): AutoRefre
     reset,
     dispose,
     isSyncing: () => inFlight !== null,
-    getLastSuccessAt: () => lastSuccessAt
+    getLastSuccessAt: () => lastSuccessAt,
+    getGeneration: () => generation
   };
 }
 

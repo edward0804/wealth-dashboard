@@ -1,4 +1,4 @@
-const CACHE_NAME = "wealth-pwa-shell-cbd48629f109";
+const CACHE_NAME = "wealth-pwa-shell-63f124b7eb23";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -62,37 +62,69 @@ self.addEventListener("fetch", (event) => {
     url.pathname.endsWith("/index.html");
 
   if (isHtmlNav) {
-    // Always bypass HTTP disk cache for HTML shell on iOS PWA; fall back to Cache Storage only when offline
+    // Skip writing query-string HTML fetches (e.g. ./index.html?t=...) to avoid Cache Storage pollution
+    const hasQuery = Boolean(url.search);
+    let resolveCacheDone;
+    const cacheDonePromise = new Promise((resolve) => {
+      resolveCacheDone = resolve;
+    });
+    event.waitUntil(cacheDonePromise);
+
     event.respondWith(
       fetch(new Request(req.url, { cache: "no-store", credentials: "same-origin" }))
         .then((res) => {
-          if (res && res.status === 200) {
+          if (res && res.status === 200 && !hasQuery) {
             const clone1 = res.clone();
             const clone2 = res.clone();
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put(req, clone1);
-              cache.put("./index.html", clone2);
-            });
+            caches
+              .open(CACHE_NAME)
+              .then((cache) =>
+                Promise.all([
+                  cache.put(req, clone1),
+                  cache.put("./index.html", clone2)
+                ])
+              )
+              .catch(() => undefined)
+              .finally(() => resolveCacheDone());
+          } else {
+            resolveCacheDone();
           }
           return res;
         })
-        .catch(() =>
-          caches.match(req).then((cached) => cached || caches.match("./index.html"))
-        )
+        .catch(() => {
+          resolveCacheDone();
+          return caches.match(req).then((cached) => cached || caches.match("./index.html"));
+        })
     );
     return;
   }
 
-  // Network-first with cache fallback for manifest & icons
+  // Network-first with cache fallback for manifest & icons (skip timestamp cache-busted exports ?t=...)
+  const hasTimestampBust = url.searchParams.has("t");
+  let resolveAssetCacheDone;
+  const assetCacheDonePromise = new Promise((resolve) => {
+    resolveAssetCacheDone = resolve;
+  });
+  event.waitUntil(assetCacheDonePromise);
+
   event.respondWith(
     fetch(req)
       .then((res) => {
-        if (res && res.status === 200) {
+        if (res && res.status === 200 && !hasTimestampBust) {
           const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+          caches
+            .open(CACHE_NAME)
+            .then((cache) => cache.put(req, clone))
+            .catch(() => undefined)
+            .finally(() => resolveAssetCacheDone());
+        } else {
+          resolveAssetCacheDone();
         }
         return res;
       })
-      .catch(() => caches.match(req))
+      .catch(() => {
+        resolveAssetCacheDone();
+        return caches.match(req);
+      })
   );
 });

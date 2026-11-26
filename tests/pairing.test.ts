@@ -92,4 +92,33 @@ describe("PWA pairing bridge utilities", () => {
     expect(sanitizeExternalUrl("http://insecure.example.com/sheet")).toBe("#");
     expect(sanitizeExternalUrl(null)).toBe("#");
   });
+
+  it("aborts and rejects with timeout PwaCloudApiError when cloud fetch hangs", async () => {
+    let observedSignal: AbortSignal | undefined;
+    const hangingFetch = vi.fn((_url: string, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    });
+    vi.stubGlobal("fetch", hangingFetch);
+    try {
+      await expect(
+        postPwaCloudApi(
+          { apiUrl: validExecUrl, apiToken: validToken },
+          "getPortfolioPayload",
+          {},
+          { timeoutMs: 25 }
+        )
+      ).rejects.toMatchObject({
+        name: "PwaCloudApiError",
+        isTimeout: true
+      });
+      expect(observedSignal?.aborted).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

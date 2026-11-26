@@ -19,7 +19,7 @@ function createMemoryStorage(): StorageLike {
 }
 
 describe("PWA OTA app self-updater", () => {
-  it("detects a newer version.json build, clears old caches, notifies UI, and reloads automatically", async () => {
+  it("detects a newer version.json build, preserves offline caches, updates SW, notifies UI, and reloads automatically", async () => {
     const storage = createMemoryStorage();
     const clearCaches = vi.fn(async () => {});
     const updateSw = vi.fn(async () => {});
@@ -49,7 +49,8 @@ describe("PWA OTA app self-updater", () => {
       "./version.json?t=1700000000000",
       expect.objectContaining({ cache: "no-store" })
     );
-    expect(clearCaches).toHaveBeenCalledTimes(1);
+    // Must NOT wipe offline caches before reload (prevents offline white screen)
+    expect(clearCaches).not.toHaveBeenCalled();
     expect(updateSw).toHaveBeenCalledTimes(1);
     expect(onBeforeReload).toHaveBeenCalledWith("new-build-999");
     expect(reloadPage).toHaveBeenCalledTimes(1);
@@ -166,5 +167,92 @@ describe("PWA OTA app self-updater", () => {
     const second = await updater2.handleControllerChange();
     expect(second.status).toBe("loop-guarded");
     expect(reloadPage).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts hung version.json fetches on timeout without locking inFlight and clears timers cleanly", async () => {
+    let attempt = 0;
+    let firstAborted = false;
+    const clearedIds: unknown[] = [];
+
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+      attempt += 1;
+      if (attempt === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            firstAborted = true;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ version: "v1-cur" })
+      } as unknown as Response);
+    }) as unknown as typeof fetch;
+
+    const updater = createAppUpdater({
+      currentVersion: "v1-cur",
+      fetchTimeoutMs: 25,
+      fetchFn: fetchMock,
+      storage: createMemoryStorage(),
+      clearTimeoutFn: (id) => {
+        clearedIds.push(id);
+        clearTimeout(id);
+      }
+    });
+
+    const r1 = await updater.checkForUpdate(true);
+    expect(r1.status).toBe("error");
+    expect(firstAborted).toBe(true);
+
+    // Subsequent check must NOT be locked by the previous timed-out inFlight promise
+    const r2 = await updater.checkForUpdate(true);
+    expect(r2).toEqual({ status: "up-to-date", remoteVersion: "v1-cur" });
+    expect(attempt).toBe(2);
+    expect(clearedIds.length).toBeGreaterThan(0);
+  });
+
+  it("preserves queued pendingVersion on controllerchange and cleans stale sw-upgrade-from markers after boot", async () => {
+    const storage = createMemoryStorage();
+    let modalOpen = true;
+    const reloadPage = vi.fn();
+
+    const updater = createAppUpdater({
+      currentVersion: "v1-old",
+      reloadDelayMs: 0,
+      canReloadNow: () => !modalOpen,
+      fetchFn: (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ version: "v2-fresh" })
+      })) as unknown as typeof fetch,
+      storage,
+      reloadPage
+    });
+
+    const deferred = await updater.checkForUpdate(true);
+    expect(deferred).toEqual({ status: "deferred", remoteVersion: "v2-fresh" });
+    expect(updater.getPendingVersion()).toBe("v2-fresh");
+
+    // SW controllerchange while modal is open must NOT clobber "v2-fresh" with "sw-upgrade-from:v1-old"
+    const swRes = await updater.handleControllerChange();
+    expect(swRes).toEqual({ status: "deferred", remoteVersion: "v2-fresh" });
+    expect(updater.getPendingVersion()).toBe("v2-fresh");
+
+    // Simulate booted v2-fresh instance cleaning up a leftover "sw-upgrade-from:v1-old" marker
+    storage.setItem(RELOADED_VERSION_STORAGE_KEY, "sw-upgrade-from:v1-old");
+    const bootedUpdater = createAppUpdater({
+      currentVersion: "v2-fresh",
+      fetchFn: (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ version: "v2-fresh" })
+      })) as unknown as typeof fetch,
+      storage
+    });
+    const checkAfterBoot = await bootedUpdater.checkForUpdate(true);
+    expect(checkAfterBoot).toEqual({ status: "up-to-date", remoteVersion: "v2-fresh" });
+    expect(storage.getItem(RELOADED_VERSION_STORAGE_KEY)).toBeNull();
   });
 });

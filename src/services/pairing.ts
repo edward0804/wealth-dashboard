@@ -10,15 +10,22 @@ declare global {
   }
 }
 
+export const DEFAULT_CLOUD_API_TIMEOUT_MS = 15_000;
+
 export class PwaCloudApiError extends Error {
   readonly isUnauthorized: boolean;
   readonly isMissingConfig: boolean;
+  readonly isTimeout: boolean;
 
-  constructor(message: string, opts: { isUnauthorized?: boolean; isMissingConfig?: boolean } = {}) {
+  constructor(
+    message: string,
+    opts: { isUnauthorized?: boolean; isMissingConfig?: boolean; isTimeout?: boolean } = {}
+  ) {
     super(message);
     this.name = "PwaCloudApiError";
     this.isUnauthorized = Boolean(opts.isUnauthorized);
     this.isMissingConfig = Boolean(opts.isMissingConfig);
+    this.isTimeout = Boolean(opts.isTimeout);
   }
 }
 
@@ -93,7 +100,7 @@ export function parsePairingCode(rawStr: unknown): PwaConfig {
   const apiUrl = validateAppsScriptExecUrl(decoded?.u, "配對碼內");
   const apiToken = String(decoded?.t || "").trim();
   if (apiToken.length < 16) {
-    throw new Error("配對碼內的加密金鑰無效");
+    throw new Error("配對碼內的存取金鑰無效");
   }
   return { apiUrl, apiToken };
 }
@@ -102,7 +109,7 @@ export function encodePairingCode(apiUrl: unknown, apiToken: unknown): string {
   const cleanUrl = validateAppsScriptExecUrl(apiUrl, "目前設定中");
   const cleanToken = String(apiToken || "").trim();
   if (cleanToken.length < 16) {
-    throw new Error("目前沒有有效的 256-bit 加密連線金鑰");
+    throw new Error("目前沒有有效的 256-bit 連線金鑰");
   }
   const raw = JSON.stringify({ u: cleanUrl, t: cleanToken });
   return "WDB1:" + utf8ToBase64(raw);
@@ -116,31 +123,70 @@ export function formatMaskedExecUrl(apiUrl: unknown): string {
 }
 
 /**
- * Posts an authenticated JSON command to the deployed Google Apps Script Web App bridge.
+ * Posts an authenticated JSON command to the deployed Google Apps Script Web App bridge
+ * with a strict AbortController timeout to prevent half-open sockets locking inFlight.
  */
 export async function postPwaCloudApi<T extends { ok?: boolean; unauthorized?: boolean; error?: string }>(
   cfg: PwaConfig,
   action: string,
-  payload: Record<string, unknown> = {}
+  payload: Record<string, unknown> = {},
+  opts: { timeoutMs?: number } = {}
 ): Promise<T> {
   if (!hasPwaCloudBridge(cfg)) {
     throw new PwaCloudApiError("請先貼上 Google Sheet 專屬配對碼以連線雲端帳本", { isMissingConfig: true });
   }
+
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_CLOUD_API_TIMEOUT_MS;
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+
   let resp: Response;
+  let text: string;
   try {
-    resp = await fetch(cfg.apiUrl, {
-      method: "POST",
-      cache: "no-store",
-      redirect: "follow",
-      credentials: "omit",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({
-        token: cfg.apiToken,
-        action,
-        payload
-      })
-    });
+    const fetchAndRead = async (): Promise<{ resp: Response; text: string }> => {
+      const r = await fetch(cfg.apiUrl, {
+        method: "POST",
+        cache: "no-store",
+        redirect: "follow",
+        credentials: "omit",
+        signal: controller ? controller.signal : undefined,
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify({
+          token: cfg.apiToken,
+          action,
+          payload
+        })
+      });
+      const bodyText = await r.text();
+      return { resp: r, text: bodyText };
+    };
+
+    const result = await (timeoutMs > 0
+      ? new Promise<{ resp: Response; text: string }>((resolve, reject) => {
+          timerId = setTimeout(() => {
+            timedOut = true;
+            timerId = null;
+            controller?.abort();
+            reject(new DOMException("The operation timed out.", "AbortError"));
+          }, timeoutMs);
+          fetchAndRead().then(resolve, reject);
+        })
+      : fetchAndRead());
+
+    resp = result.resp;
+    text = result.text;
   } catch (netErr) {
+    const isAbort =
+      timedOut ||
+      (netErr instanceof Error && netErr.name === "AbortError") ||
+      (typeof DOMException !== "undefined" && netErr instanceof DOMException && netErr.name === "AbortError");
+    if (isAbort) {
+      throw new PwaCloudApiError(
+        `雲端連線逾時（超過 ${Math.max(1, Math.round(timeoutMs / 1000))} 秒未回應），請檢查網路狀態後重試`,
+        { isTimeout: true }
+      );
+    }
     const rawMsg = netErr instanceof Error ? netErr.message : String(netErr || "");
     if (/load failed|failed to fetch|networkerror|cors/i.test(rawMsg)) {
       throw new PwaCloudApiError(
@@ -151,9 +197,13 @@ export async function postPwaCloudApi<T extends { ok?: boolean; unauthorized?: b
       );
     }
     throw new PwaCloudApiError(`網路連線異常：${rawMsg}`);
+  } finally {
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
   }
 
-  const text = await resp.text();
   let data: T | null = null;
   try {
     data = JSON.parse(text) as T;

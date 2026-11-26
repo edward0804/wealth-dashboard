@@ -185,8 +185,86 @@ describe("auto-refresh lifecycle controller", () => {
 
   it("formats Apps Script and ISO timestamps into concise mobile-friendly MM/DD HH:mm strings", () => {
     expect(formatShortSyncTime("2026-11-26 23:42:15")).toBe("11/26 23:42");
-    expect(formatShortSyncTime("2026-11-26T09:05:33+08:00")).toBe("11/26 09:05");
     expect(formatShortSyncTime("")).toBe("剛剛");
+
+    const utcStr = "2026-11-26T01:05:33Z";
+    const localDate = new Date(utcStr);
+    const expectedLocal = `${String(localDate.getMonth() + 1).padStart(2, "0")}/${String(localDate.getDate()).padStart(2, "0")} ${String(localDate.getHours()).padStart(2, "0")}:${String(localDate.getMinutes()).padStart(2, "0")}`;
+    expect(formatShortSyncTime(utcStr)).toBe(expectedLocal);
+
+    const offsetStr = "2026-11-26T09:05:33+08:00";
+    const offsetDate = new Date(offsetStr);
+    const expectedOffsetLocal = `${String(offsetDate.getMonth() + 1).padStart(2, "0")}/${String(offsetDate.getDate()).padStart(2, "0")} ${String(offsetDate.getHours()).padStart(2, "0")}:${String(offsetDate.getMinutes()).padStart(2, "0")}`;
+    expect(formatShortSyncTime(offsetStr)).toBe(expectedOffsetLocal);
+  });
+
+  it("discards stale in-flight sync results when reset() or markSynced() advances generation", async () => {
+    let nowMs = 100_000;
+    let resolveFirst!: (res: AutoRefreshResult) => void;
+    let callCount = 0;
+    const scheduledRetries: number[] = [];
+
+    const ctrl = createAutoRefreshController({
+      now: () => nowMs,
+      canSync: () => true,
+      retryDelayMs: 2_500,
+      setTimeoutFn: (_fn, ms) => {
+        scheduledRetries.push(ms);
+        return scheduledRetries.length as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutFn: () => {},
+      runSync: () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return new Promise<AutoRefreshResult>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.resolve({ ok: true });
+      }
+    });
+
+    const gen0 = ctrl.getGeneration();
+    const firstPromise = ctrl.trigger("interval");
+    expect(ctrl.isSyncing()).toBe(true);
+
+    // User submits a trade write mid-flight -> markSynced advances generation & records write time
+    nowMs = 101_000;
+    ctrl.markSynced(101_000);
+    expect(ctrl.getGeneration()).toBeGreaterThan(gen0);
+    expect(ctrl.getLastSuccessAt()).toBe(101_000);
+
+    // Stale sync finishes later at nowMs = 105_000 -> MUST NOT overwrite lastSuccessAt or schedule retry
+    nowMs = 105_000;
+    resolveFirst({ ok: true });
+    const staleResult = await firstPromise;
+    expect(staleResult?.ok).toBe(false);
+    expect(ctrl.getLastSuccessAt()).toBe(101_000);
+    expect(scheduledRetries).toHaveLength(0);
+
+    // Now test reset() mid-flight on a failing stale sync -> must NOT schedule retry or keep lastSuccessAt
+    let resolveFail!: (res: AutoRefreshResult) => void;
+    const ctrl2 = createAutoRefreshController({
+      now: () => nowMs,
+      canSync: () => true,
+      retryDelayMs: 2_500,
+      setTimeoutFn: (_fn, ms) => {
+        scheduledRetries.push(ms);
+        return scheduledRetries.length as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimeoutFn: () => {},
+      runSync: () =>
+        new Promise<AutoRefreshResult>((resolve) => {
+          resolveFail = resolve;
+        })
+    });
+    const pFail = ctrl2.trigger("startup");
+    ctrl2.reset();
+    expect(ctrl2.isSyncing()).toBe(false);
+    resolveFail({ ok: false, error: "old workbook error" });
+    await pFail;
+    expect(ctrl2.getLastSuccessAt()).toBeNull();
+    expect(scheduledRetries).toHaveLength(0);
   });
 
   it("binds visibilitychange, persisted pageshow, focus, online, and interval listeners cleanly", async () => {
