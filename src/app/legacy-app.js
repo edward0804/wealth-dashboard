@@ -52,7 +52,9 @@ import {
   copyTextSafe,
   escapeHtml,
   safeStorageGet,
-  safeStorageSet
+  safeStorageRemove,
+  safeStorageSet,
+  sanitizeExternalUrl
 } from "../utils/storage";
 import { parseNum } from "../utils/formatters";
 import { parseDateLoose, toIsoDateStr, todayIsoStr } from "../utils/dates";
@@ -79,6 +81,10 @@ function hasPwaCloudBridge() {
 
 function isCloudCapable() {
   return isCloudCapableBridge(state.pwaConfig);
+}
+
+function getGasClientToken() {
+  return (typeof window !== "undefined" && window.__GAS_MODAL_NONCE__) || state.pwaConfig.apiToken || "";
 }
 
 function savePwaConfig(cfg) {
@@ -247,29 +253,29 @@ function updatePrivacyBtnUi() {
 function updateSheetLinkUi(res) {
   if (res) {
     if (res.spreadsheetTitle) state.spreadsheetTitle = res.spreadsheetTitle;
-    if (res.spreadsheetUrl) state.spreadsheetUrl = res.spreadsheetUrl;
+    if (res.spreadsheetUrl) state.spreadsheetUrl = sanitizeExternalUrl(res.spreadsheetUrl);
     if (res.rebalanceTargets) {
       state.rebTargets = Object.assign({}, state.rebTargets, res.rebalanceTargets);
-      try { localStorage.setItem("wealth_rebalance_targets_v1", JSON.stringify(state.rebTargets)); } catch (_) {}
+      persistRebTargetsLocal();
     }
     if (res.monthlyReportConfig) {
       if (res.monthlyReportConfig.email) {
         state.repConfig.email = res.monthlyReportConfig.email;
-        try { localStorage.setItem("wealth_report_email", res.monthlyReportConfig.email); } catch (_) {}
+        safeStorageSet(typeof localStorage !== "undefined" ? localStorage : null, "wealth_report_email", res.monthlyReportConfig.email);
       }
       state.repConfig.triggerEnabled = Boolean(res.monthlyReportConfig.triggerEnabled);
     }
   }
   const link = document.getElementById("sheetLink");
   if (link && res) {
-    if (res.spreadsheetUrl) link.href = res.spreadsheetUrl;
+    if (res.spreadsheetUrl) link.href = sanitizeExternalUrl(res.spreadsheetUrl);
     if (res.spreadsheetTitle) {
       link.textContent = res.isDemo ? res.spreadsheetTitle : `${res.spreadsheetTitle} (Google Sheet)`;
     }
   }
   const mobLink = document.getElementById("mobOpenSheetLink");
   if (mobLink) {
-    mobLink.href = state.spreadsheetUrl || "#";
+    mobLink.href = sanitizeExternalUrl(state.spreadsheetUrl);
     mobLink.textContent = `↗ 開啟《${state.spreadsheetTitle}》`;
   }
 }
@@ -321,7 +327,7 @@ function renderKpis(m) {
     gb.textContent = fmtPct(gainPct, true);
     gb.className = `badge ${gain >= 0 ? "badge-pos" : "badge-neg"}`;
     document.getElementById("kpiDrawdownFoot").innerHTML =
-      `自 ${first.date} 起 · 距高點 (${peak.date}) 回撤 <b>${ddPct.toFixed(2)}%</b>`;
+      `自 ${escapeHtml(first.date)} 起 · 距高點 (${escapeHtml(peak.date)}) 回撤 <b>${ddPct.toFixed(2)}%</b>`;
   } else {
     document.getElementById("kpiHistGain").textContent = "尚無歷史紀錄";
     document.getElementById("kpiHistGrowthBadge").textContent = "—";
@@ -791,8 +797,8 @@ function renderRoiAndHoldings(m) {
             </div>
           </div>
           <div class="mob-item-bot">
-            <span class="mob-nowrap">${h.ticker ? `${h.ticker} · ` : ""}佔比\u00A0<b>${h.weight.toFixed(1)}%</b></span>
-            ${actBtn || `<span class="mob-nowrap">${h.isRsu ? "RSU\u00A0部位" : h.category}</span>`}
+            <span class="mob-nowrap">${h.ticker ? `${safeTicker} · ` : ""}佔比\u00A0<b>${h.weight.toFixed(1)}%</b></span>
+            ${actBtn || `<span class="mob-nowrap">${h.isRsu ? "RSU\u00A0部位" : safeCat}</span>`}
           </div>
         </div>
       `;
@@ -1405,13 +1411,13 @@ function renderRebalancePage(m) {
         </div>
         <div style="padding:8px 10px;background:var(--card);border-radius:8px;border:1px solid var(--border);">
           <b>方案 A（台股內換股）</b>：${isUp
-            ? `賣出 <b>${tw1Sym}</b> ${fmtTwd(absSwap)} ${twSh1 ? `(${twSh1})` : ""} → 買進 <b>${tw2Sym}</b> ${fmtTwd(absSwap)} ${twSh2 ? `(${twSh2})` : ""}`
-            : `賣出 <b>${tw2Sym}</b> ${fmtTwd(absSwap)} ${twSh2 ? `(${twSh2})` : ""} → 轉買 <b>${tw1Sym}</b> ${fmtTwd(absSwap)} ${twSh1 ? `(${twSh1})` : ""}`}
+            ? `賣出 <b>${escapeHtml(tw1Sym)}</b> ${fmtTwd(absSwap)} ${twSh1 ? `(${twSh1})` : ""} → 買進 <b>${escapeHtml(tw2Sym)}</b> ${fmtTwd(absSwap)} ${twSh2 ? `(${twSh2})` : ""}`
+            : `賣出 <b>${escapeHtml(tw2Sym)}</b> ${fmtTwd(absSwap)} ${twSh2 ? `(${twSh2})` : ""} → 轉買 <b>${escapeHtml(tw1Sym)}</b> ${fmtTwd(absSwap)} ${twSh1 ? `(${twSh1})` : ""}`}
         </div>
         <div style="padding:8px 10px;background:var(--card);border-radius:8px;border:1px solid var(--border);">
           <b>方案 B（美股內換股）</b>：${isUp
-            ? `賣出 <b>${us1Sym}</b> ${fmtUsd(swapUsd)} ${usSh1 ? `(${usSh1})` : ""} → 買進 <b>${us2Sym}</b> ${fmtUsd(swapUsd)} ${usSh2 ? `(${usSh2})` : ""}`
-            : `賣出 <b>${us2Sym}</b> ${fmtUsd(swapUsd)} ${usSh2 ? `(${usSh2})` : ""} → 轉買 <b>${us1Sym}</b> ${fmtUsd(swapUsd)} ${usSh1 ? `(${usSh1})` : ""}`}
+            ? `賣出 <b>${escapeHtml(us1Sym)}</b> ${fmtUsd(swapUsd)} ${usSh1 ? `(${usSh1})` : ""} → 買進 <b>${escapeHtml(us2Sym)}</b> ${fmtUsd(swapUsd)} ${usSh2 ? `(${usSh2})` : ""}`
+            : `賣出 <b>${escapeHtml(us2Sym)}</b> ${fmtUsd(swapUsd)} ${usSh2 ? `(${usSh2})` : ""} → 轉買 <b>${escapeHtml(us1Sym)}</b> ${fmtUsd(swapUsd)} ${usSh1 ? `(${usSh1})` : ""}`}
         </div>
         ${cashFloorNote}
       </div>
@@ -1559,9 +1565,9 @@ function renderXirrChart(res, activeBench) {
     tooltip.style.left = Math.max(8, leftPos) + "px";
     tooltip.style.top = "14px";
     tooltip.innerHTML = `
-      <div style="font-weight:700;margin-bottom:5px;">${p.iso}</div>
+      <div style="font-weight:700;margin-bottom:5px;">${escapeHtml(p.iso)}</div>
       <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:${colPort}">● 你的組合市值</span><b>${fmtTwd(p.portVal)}</b></div>
-      <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:${colBench}">● ${activeBench.short}</span><span>${fmtTwd(p.benchVal)}</span></div>
+      <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:${colBench}">● ${escapeHtml(activeBench.short)}</span><span>${fmtTwd(p.benchVal)}</span></div>
       <div style="margin-top:5px;padding-top:4px;border-top:1px solid var(--border);font-size:12px;font-weight:700;color:${diff >= 0 ? "var(--pos)" : "var(--neg)"};">
         累積超額差額：${fmtTwd(diff, true)}
       </div>
@@ -1779,7 +1785,7 @@ function renderMonthlyReportPage(m) {
         <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">月初基準 ${fmtTwd(st.startVal)}</div>
       </div>
       <div class="report-stat-box">
-        <div style="font-size:12px;color:var(--text-muted);">${st.ym} 單月資產增減</div>
+        <div style="font-size:12px;color:var(--text-muted);">${escapeHtml(st.ym)} 單月資產增減</div>
         <div style="font-size:20px;font-weight:800;margin-top:4px;color:${st.deltaVal >= 0 ? "var(--pos)" : "var(--neg)"};">${fmtTwd(st.deltaVal, true)}</div>
         <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">單月成長率 ${fmtPct(st.deltaPct, true)}</div>
       </div>
@@ -1807,7 +1813,7 @@ function renderMonthlyReportPage(m) {
       <div class="report-stat-box" style="padding:10px 12px;">💵 <b>現金與外幣</b>：${fmtTwd(st.cashVal)} (<b>${cashPct.toFixed(1)}%</b>)</div>
     </div>
 
-    <h3 style="font-size:15.5px;font-weight:700;margin:22px 0 8px;">2. ${st.ym} 買賣交易紀錄（共 ${st.trades.length} 筆）</h3>
+    <h3 style="font-size:15.5px;font-weight:700;margin:22px 0 8px;">2. ${escapeHtml(st.ym)} 買賣交易紀錄（共 ${st.trades.length} 筆）</h3>
     <div style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px;">
       台股買入 ${fmtTwd(st.twBuy)} ／ 賣出 ${fmtTwd(st.twSell)} ｜ 美股買入 ${fmtUsd(st.usBuyUsd)} ／ 賣出 ${fmtUsd(st.usSellUsd)}
     </div>
@@ -1874,7 +1880,7 @@ function renderRsuAndCashflow(m) {
       const valTwd = tot * m.rsuStockPriceUsd * m.usdTwd;
       return `
         <div class="rsu-row">
-          <span style="font-weight:700;">${yr} 年</span>
+          <span style="font-weight:700;">${escapeHtml(yr)} 年</span>
           <div class="bar-bg">
             <div style="width:${((d.vested / maxYrShares) * 100).toFixed(1)}%; background:#38bdf8;" title="已歸屬"></div>
             <div style="width:${((d.unvested / maxYrShares) * 100).toFixed(1)}%; background:rgba(129,140,248,0.45);" title="待歸屬"></div>
@@ -2022,9 +2028,9 @@ function syncInitCostSelection() {
   }
 
   document.getElementById("icDiagnosticBox").innerHTML = `
-    <div class="preview-row" style="margin-top:0;"><span>目前總表持有股數 (${cols.qty}${h.sheetRowNum})：</span><b>${fmtQty(h.qty, " 股")}</b></div>
+    <div class="preview-row" style="margin-top:0;"><span>目前總表持有股數 (${escapeHtml(cols.qty)}${h.sheetRowNum})：</span><b>${fmtQty(h.qty, " 股")}</b></div>
     <div class="preview-row"><span>明細已記錄買賣：</span><b>買入 ${fmtQty(h.loggedBuyQty, " 股")} · 賣出 ${fmtQty(h.loggedSellQty, " 股")}</b></div>
-    <div class="preview-row"><span>推算記帳前未記錄期初股數 (${cols.initQty}${h.sheetRowNum})：</span><b>${h.initQtyResolved > 0 ? fmtQty(h.initQtyResolved, " 股") : "0 股 (明細已 100% 涵蓋)"}</b></div>
+    <div class="preview-row"><span>推算記帳前未記錄期初股數 (${escapeHtml(cols.initQty)}${h.sheetRowNum})：</span><b>${h.initQtyResolved > 0 ? fmtQty(h.initQtyResolved, " 股") : "0 股 (明細已 100% 涵蓋)"}</b></div>
     ${extraNote}
   `;
 
@@ -2070,8 +2076,8 @@ function updateInitCostPreview() {
   const estRoi = estFinalAvg > 0 ? ((h.marketPrice - estFinalAvg) / estFinalAvg) * 100 : 0;
 
   previewBox.innerHTML = `
-    <div style="font-weight:700;margin-bottom:4px;">儲存預覽（將寫入《${escapeHtml(ovName)}》${cols.initQty}${h.sheetRowNum} & ${cols.initCost}${h.sheetRowNum}）</div>
-    <div class="preview-row"><span>寫入儲存格：</span><b>${cols.initQty}${h.sheetRowNum} = ${qInput} 股 · ${cols.initCost}${h.sheetRowNum} = ${ccyPrefix}${cInput.toFixed(2)}</b></div>
+    <div style="font-weight:700;margin-bottom:4px;">儲存預覽（將寫入《${escapeHtml(ovName)}》${escapeHtml(cols.initQty)}${h.sheetRowNum} & ${escapeHtml(cols.initCost)}${h.sheetRowNum}）</div>
+    <div class="preview-row"><span>寫入儲存格：</span><b>${escapeHtml(cols.initQty)}${h.sheetRowNum} = ${qInput} 股 · ${escapeHtml(cols.initCost)}${h.sheetRowNum} = ${ccyPrefix}${cInput.toFixed(2)}</b></div>
     <div class="preview-row"><span>合併歷次明細後目前總均價：</span><b>${ccyPrefix}${estFinalAvg.toFixed(2)} / 股（現價 ${ccyPrefix}${h.marketPrice.toFixed(2)}）</b></div>
     <div class="preview-row"><span>確切投入總成本：</span><b>${fmtTwd(estCostTwd)}</b></div>
     <div class="preview-row"><span>確切未實現損益 & 報酬率：</span><b style="color:${estPnlTwd >= 0 ? "var(--pos)" : "var(--neg)"};">${fmtTwd(estPnlTwd, true)} (${fmtPct(estRoi, true)})</b></div>
@@ -2100,7 +2106,7 @@ function syncTradeFormMarketAndSide() {
     ? (side === "賣出" ? ["一次賣出"] : ["一次買入", "定期定額", "股息再投入"])
     : (side === "賣出" ? ["一次賣出"] : ["一次買入", "定期定額", "股利"]);
 
-  typeSel.innerHTML = options.map(o => `<option value="${o}">${o}</option>`).join("");
+  typeSel.innerHTML = options.map(o => `<option value="${escapeHtml(o)}">${escapeHtml(o)}</option>`).join("");
   if (options.includes(prevType)) typeSel.value = prevType;
 
   document.getElementById("lblPrice").textContent = mkt === "TW" ? "成交股價 (TWD)" : "成交股價 (USD)";
@@ -2240,7 +2246,7 @@ function updateTickerHintAndPreview() {
 
   document.getElementById("tradePreviewBox").innerHTML = `
     <div style="font-weight:700;margin-bottom:4px;">寫入預覽（Google Sheet 資料庫連動確認）</div>
-    <div class="preview-row"><span>目標位置：</span><b>《${targetSheet}》第 #${nextRow} 列</b></div>
+    <div class="preview-row"><span>目標位置：</span><b>《${escapeHtml(targetSheet)}》第 #${nextRow} 列</b></div>
     <div class="preview-row"><span>交易內容：</span><b>${escapeHtml(dateVal.replace(/-/g, "/"))} · ${escapeHtml(side)} (${escapeHtml(tType)}) · ${escapeHtml(ticker || "—")}</b></div>
     <div class="preview-row"><span>價格與數量：</span><b>${pxVal ? (mkt === "TW" ? "NT$" + escapeHtml(pxVal) : "USD $" + escapeHtml(pxVal)) : "待成交空白"} × ${shVal || 0} 股${mkt === "TW" ? ` (總額 NT$${Number(amtVal || 0).toLocaleString()} / 手續費 ${feeVal})` : ""}</b></div>
     ${existing ? `<div class="preview-row"><span>預計持股變化：</span><b>${fmtQty(curQty, " 股")} → ${fmtQty(Math.max(0, afterQty), " 股")}</b></div>` : ""}
@@ -2320,7 +2326,7 @@ async function executeWriteRequest(httpEndpoint, gasMethod, payload) {
           if (msg.includes("UNAUTHORIZED_PWA_TOKEN")) openPwaPairModal();
           showToast("寫入失敗：" + msg);
           resolve(false);
-        })[gasMethod](payload, state.pwaConfig.apiToken || "");
+        })[gasMethod](payload, getGasClientToken());
     });
   }
 
@@ -2457,7 +2463,7 @@ async function syncLivePortfolio(reason = "manual") {
             if (isManual || fatal) showToast("同步失敗：" + msg);
             resolve({ ok: false, fatal, error: msg });
           })
-          .getPortfolioPayload(state.pwaConfig.apiToken || "");
+          .getPortfolioPayload(getGasClientToken());
       });
     }
 
@@ -3047,7 +3053,7 @@ document.getElementById("rebSaveTargetsBtn").addEventListener("click", async () 
     google.script.run
       .withSuccessHandler((res) => showToast(res.message || "✅ 已儲存再平衡目標至雲端！"))
       .withFailureHandler((err) => showToast("儲存失敗：" + err.message))
-      .saveRebalanceTargets(state.rebTargets, state.pwaConfig.apiToken || "");
+      .saveRebalanceTargets(state.rebTargets, getGasClientToken());
   } else if (!state.isDemoMode && hasPwaCloudBridge()) {
     try {
       const res = await callPwaCloudApi("saveRebalanceTargets", state.rebTargets);
@@ -3196,7 +3202,7 @@ document.getElementById("repSendNowBtn").addEventListener("click", async () => {
         btn.textContent = "✉️ 立即寄送此月報到信箱";
         showToast("寄送失敗：" + err.message);
       })
-      .sendMonthlyReportNow({ email, yearMonth: state.repSelectedYm }, state.pwaConfig.apiToken || "");
+      .sendMonthlyReportNow({ email, yearMonth: state.repSelectedYm }, getGasClientToken());
     return;
   }
 
@@ -3246,7 +3252,7 @@ document.getElementById("repToggleTriggerBtn").addEventListener("click", async (
         if (state.computed) renderMonthlyReportPage(state.computed);
         showToast("排程設定失敗：" + err.message);
       })
-      .setMonthlyReportSchedule({ enabled: nextEnabled, email }, state.pwaConfig.apiToken || "");
+      .setMonthlyReportSchedule({ enabled: nextEnabled, email }, getGasClientToken());
     return;
   }
 

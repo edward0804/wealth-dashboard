@@ -208,6 +208,11 @@ function onOpen() {
     .addToUi();
 }
 
+const TICKER_PATTERN_ = /^[A-Z0-9.:_-]{1,24}$/;
+const EMAIL_PATTERN_ = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MODAL_NONCE_TTL_SECONDS_ = 21600;
+const EMAIL_RATE_LIMIT_MAX_PER_HOUR_ = 5;
+
 function escapeHtml_(val) {
   return String(val === null || val === undefined ? "" : val)
     .replace(/&/g, "&amp;")
@@ -215,6 +220,48 @@ function escapeHtml_(val) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function safeJsonParse_(raw, fallback) {
+  if (raw === null || raw === undefined || raw === "") return fallback;
+  try {
+    return JSON.parse(String(raw));
+  } catch (err) {
+    if (typeof Logger !== "undefined" && Logger && typeof Logger.log === "function") {
+      Logger.log("safeJsonParse_ failed: " + (err && err.message ? err.message : String(err)));
+    }
+    return fallback;
+  }
+}
+
+function sanitizeSheetText_(val) {
+  const raw = String(val === null || val === undefined ? "" : val);
+  const stripped = raw.replace(/^[\s\uFEFF]+/, "");
+  if (!stripped) return "";
+  if (/^[\t\r]/.test(raw) || /^[=+\-@]/.test(stripped)) {
+    return "'" + raw.trim();
+  }
+  return raw.trim();
+}
+
+function validateTicker_(ticker) {
+  const t = String(ticker || "").trim().toUpperCase();
+  if (!t || !TICKER_PATTERN_.test(t)) {
+    throw new Error("股票代碼格式不正確（僅允許大寫英數字與 . : _ -，最多 24 字元）");
+  }
+  return t;
+}
+
+function validateEmailStrict_(rawEmail) {
+  const raw = String(rawEmail === null || rawEmail === undefined ? "" : rawEmail);
+  if (/[\r\n]/.test(raw)) {
+    throw new Error("收件 Email 不可包含換行字元");
+  }
+  const email = raw.trim();
+  if (!email || !EMAIL_PATTERN_.test(email)) {
+    throw new Error("請輸入有效的收件 Email 信箱");
+  }
+  return email;
 }
 
 function constantTimeEqual_(a, b) {
@@ -238,27 +285,49 @@ function getOrCreatePwaToken_(forceRotate) {
   return tok;
 }
 
-function resetPwaTokenFromSheetMenu() {
-  if (!SpreadsheetApp.getActiveSpreadsheet()) {
-    throw new Error("僅限從試算表內部選單重設金鑰");
+function issueModalNonce_() {
+  const nonce = "MN1_" + (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, "");
+  CacheService.getScriptCache().put("GAS_MODAL_NONCE:" + nonce, "1", MODAL_NONCE_TTL_SECONDS_);
+  return nonce;
+}
+
+function isValidModalNonce_(token) {
+  const tok = String(token || "").trim();
+  if (tok.indexOf("MN1_") !== 0 || tok.length < 36) return false;
+  const cached = CacheService.getScriptCache().get("GAS_MODAL_NONCE:" + tok);
+  return cached === "1";
+}
+
+function checkAndIncrementEmailRateLimit_() {
+  const cache = CacheService.getScriptCache();
+  const bucket = Utilities.formatDate(new Date(), "UTC", "yyyyMMddHH");
+  const key = "REPORT_EMAIL_RATE:" + bucket;
+  const parsed = Number(cache.get(key) || 0);
+  const count = isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  if (count >= EMAIL_RATE_LIMIT_MAX_PER_HOUR_) {
+    throw new Error("寄信頻率超過每小時上限（最多 " + EMAIL_RATE_LIMIT_MAX_PER_HOUR_ + " 封），請稍後再試");
+  }
+  cache.put(key, String(count + 1), 3600);
+}
+
+function resetPwaTokenFromSheetMenu(modalNonce) {
+  if (!isValidModalNonce_(modalNonce)) {
+    throw new Error("UNAUTHORIZED_MODAL_SESSION");
   }
   return { ok: true, token: getOrCreatePwaToken_(true) };
 }
 
 function verifyAccess_(clientToken) {
-  // 1. Inside container-bound Google Sheets modal / custom menu -> always authorized
-  if (SpreadsheetApp.getActiveSpreadsheet()) return true;
+  const tok = String(clientToken || "").trim();
+  if (!tok) {
+    throw new Error("UNAUTHORIZED_PWA_TOKEN: 請先輸入有效的 iPhone App 專屬配對碼");
+  }
+  // 1. Short-lived server-issued modal session nonce (injected only by Google Sheet UI menus)
+  if (isValidModalNonce_(tok)) return true;
 
-  // 2. If owner email matches active user email -> authorized
-  try {
-    const activeEmail = Session.getActiveUser().getEmail();
-    const effEmail = Session.getEffectiveUser().getEmail();
-    if (activeEmail && effEmail && activeEmail === effEmail) return true;
-  } catch (_) {}
-
-  // 3. Check 256-bit PWA_API_TOKEN (fail-closed: auto-provision token if none exists)
+  // 2. Check 256-bit PWA_API_TOKEN (fail-closed: auto-provision token if none exists)
   const savedToken = getOrCreatePwaToken_(false);
-  if (constantTimeEqual_(String(clientToken || ""), savedToken)) return true;
+  if (constantTimeEqual_(tok, savedToken)) return true;
 
   throw new Error("UNAUTHORIZED_PWA_TOKEN: 請先輸入有效的 iPhone App 專屬配對碼");
 }
@@ -298,8 +367,10 @@ function sp_getSavedExecUrl_() {
   );
 }
 
-function saveExecUrlFromMenu(urlStr) {
-  if (!SpreadsheetApp.getActiveSpreadsheet()) return;
+function saveExecUrlFromMenu(urlStr, modalNonce) {
+  if (!isValidModalNonce_(modalNonce)) {
+    throw new Error("UNAUTHORIZED_MODAL_SESSION");
+  }
   const u = normalizeAppsScriptExecUrl_(urlStr);
   if (isValidAppsScriptExecUrl_(u)) {
     const sp = PropertiesService.getScriptProperties();
@@ -308,8 +379,10 @@ function saveExecUrlFromMenu(urlStr) {
   }
 }
 
-function clearSavedExecUrlFromMenu() {
-  if (!SpreadsheetApp.getActiveSpreadsheet()) return;
+function clearSavedExecUrlFromMenu(modalNonce) {
+  if (!isValidModalNonce_(modalNonce)) {
+    throw new Error("UNAUTHORIZED_MODAL_SESSION");
+  }
   const sp = PropertiesService.getScriptProperties();
   sp.deleteProperty("CONFIRMED_EXEC_URL");
   sp.deleteProperty("SAVED_EXEC_URL");
@@ -317,6 +390,7 @@ function clearSavedExecUrlFromMenu() {
 
 function openPwaPairingDialog() {
   getTargetSpreadsheet_();
+  const modalNonce = issueModalNonce_();
   const token = getOrCreatePwaToken_(false);
   const sp = PropertiesService.getScriptProperties();
   const confirmedUrl = sp_getConfirmedExecUrl_();
@@ -385,6 +459,7 @@ function openPwaPairingDialog() {
       "</div>" +
     "</div>" +
     "<script>" +
+      "var modalNonce=" + JSON.stringify(modalNonce).replace(/</g, "\\u003c") + ";" +
       "var lastSavedExec=" + JSON.stringify(detectedUrl).replace(/</g, "\\u003c") + ";" +
       "var probeCandidates=" + JSON.stringify(probeCandidates).replace(/</g, "\\u003c") + ";" +
       "var probeSeq=0;" +
@@ -452,7 +527,7 @@ function openPwaPairingDialog() {
         "var t=document.getElementById('tokInp').value.trim();" +
         "if(!u){document.getElementById('pairCodeBox').value='請先從 Apps Script「部署 → 管理部署作業」複製結尾為 /exec 的網址貼到上方第 1 欄';setProbeStatus('');return;}" +
         "if(u.slice(-4)==='/dev'){document.getElementById('pairCodeBox').value='⚠️ 上方網址結尾是 /dev（測試網址，手機無法連線）！請改貼「部署 → 管理部署作業」中結尾為 /exec 的正式網址';setProbeStatus('');return;}" +
-        "if(isValidExec(u)&&u!==lastSavedExec){lastSavedExec=u;google.script.run.saveExecUrlFromMenu(u);}" +
+        "if(isValidExec(u)&&u!==lastSavedExec){lastSavedExec=u;google.script.run.saveExecUrlFromMenu(u,modalNonce);}" +
         "var raw=JSON.stringify({u:u,t:t});" +
         "document.getElementById('pairCodeBox').value='WDB1:'+btoa(unescape(encodeURIComponent(raw)));" +
         "if(isValidExec(u))probeActiveInput(u);" +
@@ -461,7 +536,7 @@ function openPwaPairingDialog() {
         "probeSeq++;" +
         "lastSavedExec='';" +
         "document.getElementById('execUrlInp').value='';" +
-        "google.script.run.clearSavedExecUrlFromMenu();" +
+        "google.script.run.clearSavedExecUrlFromMenu(modalNonce);" +
         "rebuildCode();" +
         "setProbeStatus('ℹ️ 已清除記住的網址。請從「部署 → 管理部署作業」複製最新 /exec 網址貼到上方第 1 欄。','#f8fafc','#cbd5e1','#475569');" +
       "}" +
@@ -485,7 +560,7 @@ function openPwaPairingDialog() {
       "}" +
       "function rotateTok(){" +
         "if(!confirm('確定要重設金鑰嗎？重設後原先已連線的手機需重新貼上新配對碼。'))return;" +
-        "google.script.run.withSuccessHandler(function(r){document.getElementById('tokInp').value=r.token;rebuildCode();}).resetPwaTokenFromSheetMenu();" +
+        "google.script.run.withSuccessHandler(function(r){document.getElementById('tokInp').value=r.token;rebuildCode();}).resetPwaTokenFromSheetMenu(modalNonce);" +
       "}" +
       "rebuildCode();" +
       "probeCandidatesOnOpen();" +
@@ -548,17 +623,24 @@ function getTargetSpreadsheet_() {
 
 function openDashboardModal() {
   getTargetSpreadsheet_();
-  const html = HtmlService.createHtmlOutputFromFile("Index")
+  const modalNonce = issueModalNonce_();
+  const nonceTag = "<script>window.__GAS_MODAL_NONCE__=" + JSON.stringify(modalNonce).replace(/</g, "\\u003c") + ";</script>";
+  const rawHtml = HtmlService.createHtmlOutputFromFile("Index").getContent();
+  const injectedHtml = /<\/head>/i.test(rawHtml)
+    ? rawHtml.replace(/<\/head>/i, function (m) { return nonceTag + m; })
+    : (nonceTag + rawHtml);
+  const html = HtmlService.createHtmlOutput(injectedHtml)
     .setWidth(1600)
     .setHeight(900);
   SpreadsheetApp.getUi().showModalDialog(html, "Duby Wealth Dashboard");
 }
 
 function doGet() {
-  return HtmlService.createHtmlOutputFromFile("Index")
-    .setTitle("Duby Wealth Dashboard")
-    .addMetaTag("viewport", "width=device-width, initial-scale=1")
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  return jsonOutput_({
+    ok: false,
+    error: "API_ONLY",
+    message: "此 Apps Script 端點僅供已配對 PWA 透過 POST API 連線，請從前端 App 網址或 Google Sheet 上方選單開啟儀表板。"
+  });
 }
 
 function ensureBenchmarkCacheSheet_(ss) {
@@ -717,8 +799,8 @@ function getPortfolioPayload(clientToken) {
     spreadsheetUrl: ss.getUrl(),
     updatedAt: Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "Asia/Taipei", "yyyy-MM-dd HH:mm:ss"),
     writeEnabled: true,
-    customCosts: savedCosts ? JSON.parse(savedCosts) : null,
-    rebalanceTargets: savedReb ? JSON.parse(savedReb) : null,
+    customCosts: safeJsonParse_(savedCosts, null),
+    rebalanceTargets: safeJsonParse_(savedReb, null),
     monthlyReportConfig: getMonthlyReportConfig_(),
     overviewFormulas: getOverviewFormulas_(ss),
     sheets: sheets
@@ -747,11 +829,12 @@ function submitTrade(payload, clientToken) {
   const ss = getTargetSpreadsheet_();
   const market = String(payload.market || "TW").toUpperCase();
   const side = (payload.side === "賣出") ? "賣出" : "買入";
-  const tradeType = String(payload.tradeType || "一次買入").trim();
+  const tradeType = sanitizeSheetText_(payload.tradeType || "一次買入") || "一次買入";
   let ticker = String(payload.ticker || "").trim().toUpperCase();
   if (!ticker) throw new Error("請輸入股票代碼");
   if (market === "TW" && ticker.indexOf("TPE:") !== 0) ticker = "TPE:" + ticker;
-  if (market === "US") ticker = ticker.replace(/^NASDAQ:|^NYSE:|^NYSEARCA:/, "");
+  if (market === "US") ticker = ticker.replace(/^NASDAQ:|^NYSE:|^NYSEARCA:|^BATS:/, "");
+  ticker = validateTicker_(ticker);
 
   const dateParts = String(payload.date || "").trim().replace(/-/g, "/").split("/");
   if (dateParts.length !== 3) {
@@ -778,10 +861,10 @@ function submitTrade(payload, clientToken) {
   const priceVal = rawPx !== "" ? Number(rawPx) : null;
   const sharesVal = rawSh !== "" ? Number(rawSh) : 0;
   const feeVal = rawFee !== "" ? Number(rawFee) : (market === "TW" ? 1 : 0);
-  if (priceVal !== null && !isFinite(priceVal)) throw new Error("成交股價格式不正確");
-  if (!isFinite(sharesVal)) throw new Error("成交股數格式不正確");
+  if (priceVal !== null && (!isFinite(priceVal) || priceVal < 0)) throw new Error("成交股價格式不正確");
+  if (!isFinite(sharesVal) || sharesVal < 0) throw new Error("成交股數格式不正確");
   if (!isFinite(feeVal) || feeVal < 0) throw new Error("手續費不可為負數");
-  const note = String(payload.note || "").trim();
+  const note = sanitizeSheetText_(payload.note || "");
 
   let tradeSheetName = market === "TW" ? "台股交易明細" : "美股交易明細";
   let tradeColMap;
@@ -830,6 +913,7 @@ function submitTrade(payload, clientToken) {
     if (sharesVal <= 0) throw new Error("請填寫大於 0 的成交股數");
     const nextRow = findNextAppendRow_(sh, tradeColMap.date);
     const amt = rawAmt !== "" ? Number(rawAmt) : (priceVal ? Number((priceVal * sharesVal).toFixed(2)) : "");
+    if (amt !== "" && (!isFinite(amt) || amt < 0)) throw new Error("美股成交總金額不正確");
     const pxCell = (priceVal === null || (isDividend && priceVal === 0)) ? "" : priceVal;
     const usPairs = [
       { colIdx: tradeColMap.date, value: dateStr },
@@ -899,7 +983,7 @@ function submitTrade(payload, clientToken) {
         const usSumRowAfter = usSumRow > afterRow ? usSumRow + 1 : usSumRow;
         const totalRowAfter = totalRow > afterRow ? totalRow + 1 : totalRow;
         const levRowAfter = (levRow && levRow > afterRow) ? levRow + 1 : levRow;
-        const cleanName = String(payload.displayName || "").trim() || (market === "TW" ? ticker.replace("TPE:", "") : ticker);
+        const cleanName = sanitizeSheetText_(payload.displayName || "") || (market === "TW" ? ticker.replace("TPE:", "") : ticker);
 
         const sheetRef = "'" + tradeSheetName.replace(/'/g, "''") + "'";
         const tDateL = colIdxToLetter_(tradeColMap.date);
@@ -951,9 +1035,13 @@ function fillPendingDca(payload, clientToken) {
   const sh = resolveSheetByRole_(ss, "twTrades");
   if (!sh) throw new Error("找不到《台股交易明細》工作表");
   const colMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 9), TW_TRADE_HEADER_SPECS_);
-  const rowNumber = Number(payload.rowNumber);
-  const price = Number(payload.price);
-  if (rowNumber < 2 || price <= 0) throw new Error("列號或股價不正確");
+  const rawRow = payload && payload.rowNumber !== undefined && payload.rowNumber !== null ? String(payload.rowNumber).trim() : "";
+  const rawPrice = payload && payload.price !== undefined && payload.price !== null ? String(payload.price).trim() : "";
+  const rowNumber = rawRow === "" ? NaN : Number(rawRow);
+  const price = rawPrice === "" ? NaN : Number(rawPrice);
+  if (!Number.isInteger(rowNumber) || rowNumber < 2 || !isFinite(price) || price <= 0) {
+    throw new Error("列號或股價不正確");
+  }
   const priceCol1 = colMap.price + 1;
   const cur = sh.getRange(rowNumber, priceCol1).getDisplayValue();
   if (cur !== "") throw new Error("該列已有成交價格：" + cur);
@@ -972,8 +1060,13 @@ function updateCashBalance(payload, clientToken) {
   const ov = resolveSheetByRole_(ss, "overview");
   if (!ov) throw new Error("找不到《整體財務狀況》工作表");
   const ovMap = resolveHeaderMap_(getSheetHeaderRow_(ov, 8), OVERVIEW_HEADER_SPECS_);
-  const accountName = String(payload.accountName || "").trim();
-  const amount = Number(payload.amount);
+  const accountName = String((payload && payload.accountName) || "").trim();
+  if (!accountName) throw new Error("請選擇現金帳戶");
+  const rawAmount = payload && payload.amount !== undefined && payload.amount !== null ? String(payload.amount).trim() : "";
+  const amount = rawAmount === "" ? NaN : Number(rawAmount);
+  if (!isFinite(amount) || amount < 0) {
+    throw new Error("現金餘額必須為大於等於 0 的有效數字");
+  }
   const maxR = Math.max(30, ov.getLastRow());
   const titles = ov.getRange(1, ovMap.name + 1, maxR, 1).getDisplayValues();
   let targetRow = null;
@@ -995,7 +1088,7 @@ function updateCashBalance(payload, clientToken) {
     ov.getRange(targetRow, valCol1).setValue(amount);
   }
   if (payload.updateNote && ovMap.note >= 0) {
-    ov.getRange(targetRow, ovMap.note + 1).setValue(String(payload.note || ""));
+    ov.getRange(targetRow, ovMap.note + 1).setValue(sanitizeSheetText_(payload.note || ""));
   }
   SpreadsheetApp.flush();
   const fresh = getPortfolioPayload(tok);
@@ -1027,10 +1120,18 @@ function updateInitialCost(payload, clientToken) {
 
   const headerRow = getSheetHeaderRow_(ov, 12);
   const ovMap = resolveHeaderMap_(headerRow, OVERVIEW_HEADER_SPECS_);
-  const rawQty = String(payload.initQty !== undefined ? payload.initQty : "").trim();
-  const rawCost = String(payload.initAvgCost !== undefined ? payload.initAvgCost : "").trim();
-  const qtyCell = rawQty === "" ? "" : Number(rawQty);
-  const costCell = (rawCost === "" || Number(rawCost) <= 0) ? "" : Number(Number(rawCost).toFixed(4));
+  const rawQty = String(payload.initQty !== undefined && payload.initQty !== null ? payload.initQty : "").trim();
+  const rawCost = String(payload.initAvgCost !== undefined && payload.initAvgCost !== null ? payload.initAvgCost : "").trim();
+  const qtyVal = rawQty === "" ? null : Number(rawQty);
+  const costVal = rawCost === "" ? null : Number(rawCost);
+  if (qtyVal !== null && (!isFinite(qtyVal) || qtyVal < 0)) {
+    throw new Error("期初未記錄股數必須為大於等於 0 的有效數字");
+  }
+  if (costVal !== null && (!isFinite(costVal) || costVal < 0)) {
+    throw new Error("期初成本均價必須為大於等於 0 的有效數字");
+  }
+  const qtyCell = qtyVal === null ? "" : qtyVal;
+  const costCell = (costVal === null || costVal <= 0) ? "" : Number(costVal.toFixed(4));
 
   const maxR = Math.max(45, ov.getLastRow());
   const titles = ov.getRange(1, ovMap.name + 1, maxR, 1).getDisplayValues();
@@ -1040,25 +1141,32 @@ function updateInitialCost(payload, clientToken) {
   }
   if (!targetRow) throw new Error("找不到項目：" + holdingName);
 
-  let qtyColIdx = findHeaderColExplicit_(headerRow, ["期初未記錄股數", "期初股數", "期初數量", "Initial Shares"]);
-  let costColIdx = findHeaderColExplicit_(headerRow, ["期初成本均價", "期初均價", "期初成本", "Initial Cost", "Avg Cost"]);
+  let qtyColIdx = findHeaderColExplicit_(headerRow, OVERVIEW_HEADER_SPECS_[0].aliases);
+  let costColIdx = findHeaderColExplicit_(headerRow, OVERVIEW_HEADER_SPECS_[1].aliases);
+  let writeQtyHeader = false;
+  let writeCostHeader = false;
 
   if (qtyColIdx < 0 || costColIdx < 0) {
     const gOccupied = String(headerRow[6] || "").trim() !== "" && qtyColIdx !== 6 && costColIdx !== 6;
     const hOccupied = String(headerRow[7] || "").trim() !== "" && qtyColIdx !== 7 && costColIdx !== 7;
-    let baseIdx = 6;
-    if (gOccupied || hOccupied) {
-      baseIdx = headerRow.length;
-      while (baseIdx > 0 && String(headerRow[baseIdx - 1] || "").trim() === "") baseIdx--;
-      if (baseIdx < 6) baseIdx = 6;
+    let nextFree = headerRow.length;
+    while (nextFree > 0 && String(headerRow[nextFree - 1] || "").trim() === "") nextFree--;
+    if (nextFree < 6) nextFree = 6;
+
+    if (qtyColIdx < 0) {
+      qtyColIdx = (!gOccupied && costColIdx !== 6) ? 6 : nextFree;
+      if (qtyColIdx >= nextFree) nextFree = qtyColIdx + 1;
+      writeQtyHeader = String(headerRow[qtyColIdx] || "").trim() === "";
     }
-    if (qtyColIdx < 0) qtyColIdx = baseIdx;
-    if (costColIdx < 0) costColIdx = (qtyColIdx === baseIdx) ? (baseIdx + 1) : (baseIdx + 1);
-    if (costColIdx === qtyColIdx) costColIdx = qtyColIdx + 1;
+    if (costColIdx < 0) {
+      costColIdx = (!hOccupied && qtyColIdx !== 7) ? 7 : nextFree;
+      if (costColIdx === qtyColIdx) costColIdx = qtyColIdx + 1;
+      writeCostHeader = String(headerRow[costColIdx] || "").trim() === "";
+    }
   }
 
-  ov.getRange(1, qtyColIdx + 1).setValue("期初未記錄股數");
-  ov.getRange(1, costColIdx + 1).setValue("期初成本均價");
+  if (writeQtyHeader) ov.getRange(1, qtyColIdx + 1).setValue("期初未記錄股數");
+  if (writeCostHeader) ov.getRange(1, costColIdx + 1).setValue("期初成本均價");
   ov.getRange(targetRow, qtyColIdx + 1).setValue(qtyCell);
   ov.getRange(targetRow, costColIdx + 1).setValue(costCell);
   SpreadsheetApp.flush();
@@ -1277,24 +1385,21 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
 function sendMonthlyReportNow(payload, clientToken) {
   verifyAccess_(clientToken || (payload && payload._token));
   const ss = getTargetSpreadsheet_();
-  const email = String((payload && payload.email) || "").trim();
-  if (!email || email.indexOf("@") < 1) {
-    throw new Error("請輸入有效的收件 Email 信箱");
-  }
+  const email = validateEmailStrict_(payload && payload.email);
+  checkAndIncrementEmailRateLimit_();
   PropertiesService.getScriptProperties().setProperty("REPORT_EMAIL", email);
   PropertiesService.getUserProperties().setProperty("REPORT_EMAIL", email);
 
   const now = new Date();
   const defaultYm = Utilities.formatDate(now, Session.getScriptTimeZone() || "Asia/Taipei", "yyyy-MM");
-  const ym = String((payload && payload.yearMonth) || defaultYm);
+  const rawYm = String((payload && payload.yearMonth) || "").trim();
+  const ym = /^\d{4}-\d{2}$/.test(rawYm) ? rawYm : defaultYm;
   const rep = buildStandaloneMonthlyReport_(ss, ym);
-  const subject = (payload && payload.subject) ? String(payload.subject) : rep.subject;
-  const htmlBody = (payload && payload.htmlBody) ? String(payload.htmlBody) : rep.html;
 
   MailApp.sendEmail({
     to: email,
-    subject: subject,
-    htmlBody: htmlBody
+    subject: rep.subject,
+    htmlBody: rep.html
   });
 
   return {
@@ -1307,9 +1412,12 @@ function sendMonthlyReportNow(payload, clientToken) {
 function setMonthlyReportSchedule(payload, clientToken) {
   verifyAccess_(clientToken || (payload && payload._token));
   const enabled = Boolean(payload && payload.enabled);
-  const email = String((payload && payload.email) || "").trim();
-  if (enabled && (!email || email.indexOf("@") < 1)) {
-    throw new Error("啟用每月自動寄信前，請先填寫收件 Email 信箱");
+  const rawEmail = payload && payload.email !== undefined && payload.email !== null ? String(payload.email) : "";
+  let email = "";
+  if (enabled) {
+    email = validateEmailStrict_(rawEmail);
+  } else if (rawEmail.trim()) {
+    email = validateEmailStrict_(rawEmail);
   }
   if (email) {
     PropertiesService.getScriptProperties().setProperty("REPORT_EMAIL", email);
@@ -1364,7 +1472,8 @@ function sendQuickReportFromMenu() {
     SpreadsheetApp.getUi().alert("請先開啟「📊 財務儀表板 → 📬 自動財務月報」分頁設定收件信箱！");
     return;
   }
-  const res = sendMonthlyReportNow({ email: cfg.email });
+  const modalNonce = issueModalNonce_();
+  const res = sendMonthlyReportNow({ email: cfg.email }, modalNonce);
   SpreadsheetApp.getUi().alert(res.message);
 }
 

@@ -65,6 +65,23 @@ export function escapeHtml(val: unknown): string {
     .replace(/'/g, "&#39;");
 }
 
+/**
+ * Allows only explicit "#" or https: external URLs, neutralizing javascript:/data:/vbscript: URIs.
+ */
+export function sanitizeExternalUrl(raw: unknown): string {
+  const s = String(raw === null || raw === undefined ? "" : raw).trim();
+  if (!s || s === "#") return "#";
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === "https:") {
+      return parsed.href;
+    }
+  } catch {
+    return "#";
+  }
+  return "#";
+}
+
 export async function copyTextSafe(text: string): Promise<boolean> {
   if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
     try {

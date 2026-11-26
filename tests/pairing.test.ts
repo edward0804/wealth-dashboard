@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { sanitizeExternalUrl } from "../src/utils/storage";
 import {
   PwaCloudApiError,
   encodePairingCode,
@@ -77,5 +78,18 @@ describe("PWA pairing bridge utilities", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("sanitizes external URLs to allow only https: or '#' and blocks javascript:/data: URIs", () => {
+    expect(sanitizeExternalUrl("https://docs.google.com/spreadsheets/d/abc/edit")).toBe(
+      "https://docs.google.com/spreadsheets/d/abc/edit"
+    );
+    expect(sanitizeExternalUrl("#")).toBe("#");
+    expect(sanitizeExternalUrl("#demo")).toBe("#");
+    expect(sanitizeExternalUrl("javascript:alert(1)")).toBe("#");
+    expect(sanitizeExternalUrl("  JaVaScRiPt:alert(document.cookie) ")).toBe("#");
+    expect(sanitizeExternalUrl("data:text/html,<script>alert(1)</script>")).toBe("#");
+    expect(sanitizeExternalUrl("http://insecure.example.com/sheet")).toBe("#");
+    expect(sanitizeExternalUrl(null)).toBe("#");
   });
 });

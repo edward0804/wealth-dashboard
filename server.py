@@ -14,6 +14,7 @@ import csv
 import datetime as dt
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -416,6 +417,46 @@ def normalize_sheet_date(date_str: str) -> tuple[str, dt.date]:
     return f"{d.year}/{d.month}/{d.day}", d
 
 
+TICKER_PATTERN = re.compile(r"^[A-Z0-9.:_-]{1,24}$")
+
+
+def sanitize_sheet_text(val: object) -> str:
+    raw = "" if val is None else str(val)
+    stripped = raw.lstrip(" \t\r\n\ufeff")
+    if not stripped:
+        return ""
+    if raw[:1] in ("\t", "\r") or stripped[0] in ("=", "+", "-", "@"):
+        return "'" + raw.strip()
+    return raw.strip()
+
+
+def _parse_finite_float(val: object, field_name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{field_name}格式不正確")
+    try:
+        num = float(val)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name}格式不正確") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{field_name}必須為有限數值")
+    return num
+
+
+def _parse_strict_int(val: object, field_name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{field_name}格式不正確")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"{field_name}必須為整數")
+        return int(val)
+    s = str(val if val is not None else "").strip()
+    if not s or not re.fullmatch(r"[+-]?\d+", s):
+        raise ValueError(f"{field_name}必須為整數")
+    return int(s)
+
+
 def normalize_ticker(market: str, raw_ticker: str) -> str:
     t = str(raw_ticker).strip().upper()
     if not t:
@@ -427,6 +468,8 @@ def normalize_ticker(market: str, raw_ticker: str) -> str:
         for prefix in ("NASDAQ:", "NYSE:", "NYSEARCA:", "BATS:"):
             if t.startswith(prefix):
                 t = t[len(prefix) :]
+    if not TICKER_PATTERN.match(t):
+        raise ValueError("股票代碼格式不正確（僅允許大寫英數字與 . : _ -，最多 24 字元）")
     return t
 
 
@@ -549,7 +592,7 @@ def auto_insert_new_overview_holding(
     )
 
     # 2. Populate new holding row formulas + ensure summary SUM formulas cover the expanded range
-    clean_name = display_name.strip() or (ticker.replace("TPE:", "") if market == "TW" else ticker)
+    clean_name = sanitize_sheet_text(display_name) or (ticker.replace("TPE:", "") if market == "TW" else ticker)
     qt = _qsheet(tr_name)
     b_formula = (
         f"=SUMIFS({qt}!${tr_sh_l}:${tr_sh_l}, {qt}!${tr_date_l}:${tr_date_l}, \"<=\"&TODAY(), {qt}!${tr_tick_l}:${tr_tick_l}, \"{ticker}\", {qt}!${tr_side_l}:${tr_side_l}, \"買入\")"
@@ -638,12 +681,12 @@ def handle_add_trade(payload: dict) -> dict:
     else:
         raise ValueError("買賣別必須為「買入」或「賣出」")
 
-    trade_type = str(payload.get("tradeType", "一次買入")).strip()
+    trade_type = sanitize_sheet_text(payload.get("tradeType", "一次買入")) or "一次買入"
     ticker = normalize_ticker(market, payload.get("ticker", ""))
-    note = str(payload.get("note", "")).strip()
+    note = sanitize_sheet_text(payload.get("note", ""))
     sync_overview = bool(payload.get("syncOverviewStatic", True))
     add_to_overview = bool(payload.get("addToOverview", True))
-    display_name = str(payload.get("displayName", "")).strip()
+    display_name = sanitize_sheet_text(payload.get("displayName", ""))
     is_leveraged_2x = bool(payload.get("isLeveraged2x", False))
 
     raw_price = str(payload.get("price", "")).strip()
@@ -651,14 +694,16 @@ def handle_add_trade(payload: dict) -> dict:
     raw_amount = str(payload.get("amount", "")).strip()
     raw_fee = str(payload.get("fee", "1")).strip()
 
-    price_val: float | None = float(raw_price) if raw_price != "" else None
-    shares_val: float = float(raw_shares) if raw_shares != "" else 0.0
-    fee_val: float = float(raw_fee) if raw_fee != "" else (1.0 if market == "TW" else 0.0)
+    price_val: float | None = _parse_finite_float(raw_price, "成交股價") if raw_price != "" else None
+    shares_val: float = _parse_finite_float(raw_shares, "成交股數") if raw_shares != "" else 0.0
+    fee_val: float = _parse_finite_float(raw_fee, "手續費") if raw_fee != "" else (1.0 if market == "TW" else 0.0)
 
     if price_val is not None and price_val < 0:
         raise ValueError("成交價格不可為負數")
     if shares_val < 0:
         raise ValueError("成交股數不可為負數")
+    if fee_val < 0:
+        raise ValueError("手續費不可為負數")
 
     sid = require_spreadsheet_id()
     sheet_titles = get_remote_sheet_titles(sid)
@@ -671,7 +716,9 @@ def handle_add_trade(payload: dict) -> dict:
             raise ValueError("請填寫大於 0 的成交價格與成交股數")
 
         if raw_amount != "":
-            amount_val = round(float(raw_amount), 2)
+            amount_val = round(_parse_finite_float(raw_amount, "成交金額"), 2)
+            if amount_val < 0:
+                raise ValueError("成交／扣款金額不可為負數")
         elif price_val is not None:
             amount_val = round(price_val * shares_val + (fee_val if side == "買入" else -fee_val), 2)
         else:
@@ -716,7 +763,10 @@ def handle_add_trade(payload: dict) -> dict:
 
         amount_cell: object = ""
         if raw_amount != "":
-            amount_cell = round(float(raw_amount), 2)
+            us_amt = round(_parse_finite_float(raw_amount, "成交金額"), 2)
+            if us_amt < 0:
+                raise ValueError("美股成交金額不可為負數")
+            amount_cell = us_amt
         elif price_val is not None and price_val > 0:
             amount_cell = round(price_val * shares_val, 2)
 
@@ -809,8 +859,8 @@ def handle_add_trade(payload: dict) -> dict:
 
 
 def handle_fill_dca(payload: dict) -> dict:
-    row_number = int(payload.get("rowNumber", 0))
-    price = float(payload.get("price", 0))
+    row_number = _parse_strict_int(payload.get("rowNumber", 0), "列號")
+    price = _parse_finite_float(payload.get("price", 0), "成交股價")
     if row_number < 2 or price <= 0:
         raise ValueError("請提供有效的列號與大於 0 的成交股價")
 
@@ -851,8 +901,8 @@ def handle_fill_dca(payload: dict) -> dict:
 
 def handle_update_cash(payload: dict) -> dict:
     account_name = str(payload.get("accountName", "")).strip()
-    amount = float(payload.get("amount", -1))
-    note = str(payload.get("note", "")).strip()
+    amount = _parse_finite_float(payload.get("amount", -1), "現金餘額")
+    note = sanitize_sheet_text(payload.get("note", ""))
     update_note = bool(payload.get("updateNote", False))
 
     if not account_name or amount < 0:
@@ -920,14 +970,14 @@ def handle_update_initial_cost(payload: dict) -> dict:
 
     init_qty_cell: object = ""
     if raw_init_qty != "":
-        q_val = float(raw_init_qty)
+        q_val = _parse_finite_float(raw_init_qty, "期初未記錄股數")
         if q_val < 0:
             raise ValueError("期初未記錄股數不可為負數")
         init_qty_cell = int(q_val) if q_val.is_integer() else round(q_val, 6)
 
     init_cost_cell: object = ""
     if raw_init_cost != "":
-        c_val = float(raw_init_cost)
+        c_val = _parse_finite_float(raw_init_cost, "期初成本均價")
         if c_val < 0:
             raise ValueError("期初成本均價不可為負數")
         init_cost_cell = round(c_val, 4) if c_val > 0 else ""
