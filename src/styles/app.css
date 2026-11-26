@@ -139,6 +139,28 @@ body {
 .btn:hover { background: var(--card-hover); border-color: var(--border-strong); }
 .btn:disabled { opacity: 0.55; cursor: not-allowed; }
 
+@keyframes syncSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.sync-icon {
+  display: inline-block;
+  line-height: 1;
+}
+#syncBtn.is-syncing {
+  border-color: var(--accent);
+  color: var(--accent);
+  opacity: 0.85;
+}
+#syncBtn.is-syncing .sync-icon {
+  animation: syncSpin 0.9s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  #syncBtn.is-syncing .sync-icon {
+    animation: none;
+  }
+}
+
 .btn-privacy-active {
   background: var(--warn-bg);
   color: var(--warn);

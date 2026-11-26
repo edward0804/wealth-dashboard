@@ -130,6 +130,7 @@ export async function postPwaCloudApi<T extends { ok?: boolean; unauthorized?: b
   try {
     resp = await fetch(cfg.apiUrl, {
       method: "POST",
+      cache: "no-store",
       redirect: "follow",
       credentials: "omit",
       headers: { "Content-Type": "text/plain;charset=utf-8" },

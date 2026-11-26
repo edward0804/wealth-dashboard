@@ -17,6 +17,11 @@ import {
   buildDemoDashboardPayload
 } from "../services/demo";
 import {
+  bindBrowserAutoRefresh,
+  createAutoRefreshController,
+  formatShortSyncTime
+} from "../services/auto-refresh";
+import {
   PwaCloudApiError,
   encodePairingCode,
   formatMaskedExecUrl,
@@ -2296,7 +2301,8 @@ async function executeWriteRequest(httpEndpoint, gasMethod, payload) {
     return new Promise((resolve) => {
       google.script.run
         .withSuccessHandler((res) => {
-          applyPayloadToState(res, `Apps Script 已寫入並同步 · ${res.updatedAt}`);
+          applyPayloadToState(res, `☁️ 已寫入並同步 ${formatShortSyncTime(res.updatedAt)}`);
+          autoRefreshController.markSynced();
           populateModalControls();
           showToast(res.message || "已成功寫入 Google Sheet！");
           resolve(true);
@@ -2314,7 +2320,8 @@ async function executeWriteRequest(httpEndpoint, gasMethod, payload) {
     try {
       const res = await callPwaCloudApi(gasMethod, payload);
       if (res && res.sheets) {
-        applyPayloadToState(res, `☁️ 雲端已寫入並同步 · ${res.updatedAt || "剛剛"}`);
+        applyPayloadToState(res, `☁️ 已寫入並同步 ${formatShortSyncTime(res.updatedAt)}`);
+        autoRefreshController.markSynced();
         populateModalControls();
       }
       showToast((res && res.message) || "已成功寫入 Google Sheet！");
@@ -2339,8 +2346,9 @@ async function executeWriteRequest(httpEndpoint, gasMethod, payload) {
     if (data.sheets) {
       applyPayloadToState(
         data,
-        `已寫入並同步 Google Sheet · ${String(data.updatedAt || "").replace("T", " ").slice(0, 19)}`
+        `☁️ 已寫入並同步 ${formatShortSyncTime(data.updatedAt)}`
       );
+      autoRefreshController.markSynced();
       populateModalControls();
     }
     showToast(data.message || "已成功寫入 Google Sheet！");
@@ -2365,6 +2373,137 @@ function refreshAllViews() {
   if (state.activePage === "report") renderMonthlyReportPage(state.computed);
 }
 
+let swRegistration = null;
+let localhostBackendAvailable = false;
+
+function setSyncUiBusy(isBusy, reason = "manual") {
+  const btn = document.getElementById("syncBtn");
+  if (btn) {
+    btn.disabled = isBusy;
+    btn.classList.toggle("is-syncing", isBusy);
+    btn.setAttribute("aria-busy", isBusy ? "true" : "false");
+    const lbl = btn.querySelector(".btn-lbl-desk");
+    if (lbl) lbl.textContent = isBusy ? " 同步中..." : " 同步讀取";
+  }
+  const statusEl = document.getElementById("syncStatus");
+  if (isBusy && statusEl && state.rawSheets && !state.isDemoMode) {
+    statusEl.textContent = reason === "retry"
+      ? "🔄 重新同步最新數據中..."
+      : "🔄 自動同步最新數據中...";
+  }
+}
+
+async function syncLivePortfolio(reason = "manual") {
+  const statusEl = document.getElementById("syncStatus");
+  const mode = getRuntimeMode();
+  const isManual = reason === "manual";
+  const hasExistingData = Boolean(state.rawSheets && !state.isDemoMode);
+
+  if (mode === "pwa" && !hasPwaCloudBridge()) {
+    if (isManual) {
+      applyPayloadToState(
+        buildDemoDashboardPayload(),
+        "🧪 Demo 互動展示預覽模式 · 貼上配對碼即可切換真實帳本"
+      );
+      showToast("目前為 Demo 預覽模式；貼上配對碼後即可同步你的 Google Sheet");
+    }
+    return { ok: false, fatal: true, error: "尚未設定雲端配對碼" };
+  }
+
+  setSyncUiBusy(true, reason);
+  try {
+    if (mode === "gas") {
+      return await new Promise((resolve) => {
+        google.script.run
+          .withSuccessHandler((res) => {
+            applyPayloadToState(res, `☁️ 已同步 ${formatShortSyncTime(res.updatedAt)}`);
+            if (isManual) showToast("已從 Google Sheet 重新讀取最新數據");
+            resolve({ ok: true });
+          })
+          .withFailureHandler((err) => {
+            const msg = (err && err.message) ? err.message : String(err);
+            const fatal = msg.includes("UNAUTHORIZED_PWA_TOKEN");
+            if (fatal) openPwaPairModal();
+            if (statusEl) {
+              statusEl.textContent = hasExistingData
+                ? `快取 (${formatShortSyncTime(state.updatedAt)}) · 同步失敗`
+                : ("讀取失敗：" + msg);
+            }
+            if (isManual || fatal) showToast("同步失敗：" + msg);
+            resolve({ ok: false, fatal, error: msg });
+          })
+          .getPortfolioPayload(state.pwaConfig.apiToken || "");
+      });
+    }
+
+    if (mode === "pwa") {
+      try {
+        const res = await callPwaCloudApi("getPortfolioPayload");
+        applyPayloadToState(res, `☁️ 已同步 ${formatShortSyncTime(res.updatedAt)}`);
+        if (isManual) showToast("✅ 已從 Google Sheet 同步最新股價與帳務！");
+        return { ok: true };
+      } catch (err) {
+        const msg = (err && err.message) ? err.message : String(err);
+        const fatal = err instanceof PwaCloudApiError && (err.isMissingConfig || err.isUnauthorized);
+        state.lastPairingFailed = true;
+        updatePwaModalUi();
+        if (statusEl) {
+          statusEl.textContent = hasExistingData
+            ? `快取 (${formatShortSyncTime(state.updatedAt)}) · ${fatal ? "需重新配對" : "等待重連"}`
+            : ("雲端連線失敗：" + msg);
+        }
+        if (isManual) {
+          showToast("雲端同步失敗：" + msg);
+        } else if (reason === "retry" || fatal || !hasExistingData) {
+          showToast("背景同步提醒：" + msg);
+        }
+        if (!hasExistingData && (reason === "startup" || fatal)) {
+          setPwaPairError(msg, state.pwaConfig.apiUrl);
+          openPwaPairModal();
+        }
+        return { ok: false, fatal, error: msg };
+      }
+    }
+
+    // Localhost mode (server.py)
+    try {
+      const resp = await fetch("/api/sync", { method: "POST", cache: "no-store" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const data = await resp.json();
+      applyPayloadToState(
+        data,
+        `☁️ 已同步 ${formatShortSyncTime(data.updatedAt)}`
+      );
+      if (isManual) {
+        showToast(data.synced ? "已成功同步最新 Google Sheet 資料！" : (data.message || "已顯示快取資料"));
+      }
+      return { ok: true };
+    } catch (err) {
+      const msg = (err && err.message) ? err.message : String(err);
+      if (isManual) showToast("同步失敗：" + msg);
+      return { ok: false, fatal: false, error: msg };
+    }
+  } finally {
+    setSyncUiBusy(false, reason);
+  }
+}
+
+const autoRefreshController = createAutoRefreshController({
+  minResumeIntervalMs: 15_000,
+  periodicIntervalMs: 300_000,
+  retryDelayMs: 2_500,
+  maxAutoRetries: 1,
+  canSync: () => {
+    const mode = getRuntimeMode();
+    if (mode === "gas") return true;
+    if (mode === "pwa") return hasPwaCloudBridge();
+    return localhostBackendAvailable;
+  },
+  isVisible: () => typeof document === "undefined" || document.visibilityState === "visible",
+  isOnline: () => typeof navigator === "undefined" || navigator.onLine !== false,
+  runSync: (reason) => syncLivePortfolio(reason)
+});
+
 async function loadInitialData() {
   const statusEl = document.getElementById("syncStatus");
   document.getElementById("fDate").value = todayIsoStr();
@@ -2383,26 +2522,20 @@ async function loadInitialData() {
 
   if (mode === "gas") {
     if (cached) {
-      applyPayloadToState(cached, "⚡ 快取秒開 · 背景同步最新股價中...");
-    } else {
+      applyPayloadToState(cached, "🔄 自動同步最新數據中...");
+    } else if (statusEl) {
       statusEl.textContent = "正在從 Google Sheet 雲端讀取...";
     }
-    google.script.run
-      .withSuccessHandler((res) => {
-        applyPayloadToState(res, `Apps Script 即時連線 · 更新於 ${res.updatedAt}`);
-      })
-      .withFailureHandler((err) => {
-        const msg = (err && err.message) ? err.message : String(err);
-        if (msg.includes("UNAUTHORIZED_PWA_TOKEN")) openPwaPairModal();
-        statusEl.textContent = cached ? `離線快取 (${cached.updatedAt}) · 雲端驗證失敗` : ("讀取失敗：" + msg);
-      })
-      .getPortfolioPayload(state.pwaConfig.apiToken || "");
+    await autoRefreshController.trigger("startup");
     return;
   }
 
   if (mode === "pwa") {
     if (cached) {
-      applyPayloadToState(cached, hasPwaCloudBridge() ? "⚡ 快取秒開 · 背景同步即時股價中..." : `本機快取 · ${cached.updatedAt || ""}`);
+      applyPayloadToState(
+        cached,
+        hasPwaCloudBridge() ? "🔄 自動同步最新數據中..." : `本機快取 · ${formatShortSyncTime(cached.updatedAt)}`
+      );
     }
     if (!hasPwaCloudBridge()) {
       if (!cached) {
@@ -2416,22 +2549,7 @@ async function loadInitialData() {
       }
       return;
     }
-    try {
-      const res = await callPwaCloudApi("getPortfolioPayload");
-      applyPayloadToState(res, `☁️ 雲端即時連線 · ${res.updatedAt || "剛剛"}`);
-    } catch (err) {
-      state.lastPairingFailed = true;
-      updatePwaModalUi();
-      statusEl.textContent = cached
-        ? `顯示本機快取 (${cached.updatedAt || "先前"}) · 同步失敗`
-        : ("雲端連線失敗：" + err.message);
-      showToast("背景同步提醒：" + err.message);
-      if (!cached) {
-        // Surface stored pairing target and actionable fix when first sync fails with no offline snapshot
-        setPwaPairError(err.message, state.pwaConfig.apiUrl);
-        openPwaPairModal();
-      }
-    }
+    await autoRefreshController.trigger("startup");
     return;
   }
 
@@ -2440,24 +2558,29 @@ async function loadInitialData() {
     try {
       const parsed = JSON.parse(inlineEl.textContent);
       if (parsed && parsed.sheets) {
-        applyPayloadToState(parsed, `本地快照預覽 · 更新於 ${parsed.updatedAt || "最新"}`);
+        applyPayloadToState(parsed, `本地快照預覽 · ${formatShortSyncTime(parsed.updatedAt)}`);
         return;
       }
     } catch (_) {}
   }
 
   try {
-    const resp = await fetch("/api/data");
+    const resp = await fetch("/api/data", { cache: "no-store" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
+    localhostBackendAvailable = true;
     state.writeEnabled = Boolean(data.writeEnabled);
     applyPayloadToState(
       data,
-      `已連線本地伺服器 · 資料時間 ${String(data.updatedAt || "").replace("T", " ").slice(0, 19)}`
+      `🔄 自動同步最新數據中...`
     );
+    // Automatically pull fresh Google Sheet numbers right after instant local paint
+    void autoRefreshController.trigger("startup");
   } catch (err) {
+    localhostBackendAvailable = false;
     if (cached) {
-      applyPayloadToState(cached, `離線快取預覽 · ${cached.updatedAt || ""}`);
-    } else {
+      applyPayloadToState(cached, `離線快取預覽 · ${formatShortSyncTime(cached.updatedAt)}`);
+    } else if (statusEl) {
       statusEl.textContent = "無法載入資料：" + err.message;
     }
   }
@@ -2801,67 +2924,7 @@ document.getElementById("themeBtn").addEventListener("click", () => {
 });
 
 document.getElementById("syncBtn").addEventListener("click", async () => {
-  const btn = document.getElementById("syncBtn");
-  const restoreSyncBtn = () => {
-    btn.disabled = false;
-    btn.innerHTML = `↻<span class="btn-lbl-desk"> 同步讀取</span>`;
-  };
-  btn.disabled = true;
-  btn.innerHTML = `⏳<span class="btn-lbl-desk"> 同步中...</span>`;
-
-  const mode = getRuntimeMode();
-  if (mode === "gas") {
-    google.script.run
-      .withSuccessHandler((res) => {
-        applyPayloadToState(res, `Apps Script 即時同步完成 · ${res.updatedAt}`);
-        restoreSyncBtn();
-        showToast("已從 Google Sheet 重新讀取最新數據");
-      })
-      .withFailureHandler((err) => {
-        restoreSyncBtn();
-        const msg = (err && err.message) ? err.message : String(err);
-        if (msg.includes("UNAUTHORIZED_PWA_TOKEN")) openPwaPairModal();
-        showToast("同步失敗：" + msg);
-      })
-      .getPortfolioPayload(state.pwaConfig.apiToken || "");
-    return;
-  }
-
-  if (mode === "pwa") {
-    if (!hasPwaCloudBridge()) {
-      applyPayloadToState(
-        buildDemoDashboardPayload(),
-        "🧪 Demo 互動展示預覽模式 · 貼上配對碼即可切換真實帳本"
-      );
-      restoreSyncBtn();
-      showToast("目前為 Demo 預覽模式；貼上配對碼後即可同步你的 Google Sheet");
-      return;
-    }
-    try {
-      const res = await callPwaCloudApi("getPortfolioPayload");
-      applyPayloadToState(res, `☁️ 雲端同步完成 · ${res.updatedAt || "剛剛"}`);
-      showToast("✅ 已從 Google Sheet 同步最新股價與帳務！");
-    } catch (err) {
-      showToast("雲端同步失敗：" + err.message);
-    } finally {
-      restoreSyncBtn();
-    }
-    return;
-  }
-
-  try {
-    const resp = await fetch("/api/sync", { method: "POST" });
-    const data = await resp.json();
-    applyPayloadToState(
-      data,
-      `最新同步：${String(data.updatedAt || "").replace("T", " ").slice(0, 19)} (${data.source})`
-    );
-    showToast(data.synced ? "已成功同步最新 Google Sheet 資料！" : (data.message || "已顯示快取資料"));
-  } catch (err) {
-    showToast("同步失敗：" + err.message);
-  } finally {
-    restoreSyncBtn();
-  }
+  await autoRefreshController.trigger("manual");
 });
 
 document.getElementById("pieModeGroup").addEventListener("click", (e) => {
@@ -3237,7 +3300,8 @@ async function applyAndVerifyPairing(cfg) {
     return;
   }
   try {
-    applyPayloadToState(res, `☁️ 已連線《${res.spreadsheetTitle || "Google Sheet"}》· ${res.updatedAt || "剛剛"}`);
+    applyPayloadToState(res, `☁️ 已同步 ${formatShortSyncTime(res.updatedAt)}`);
+    autoRefreshController.markSynced();
     setPwaPairError("");
     document.getElementById("pwaPairCodeInput").value = "";
     closePwaPairModal();
@@ -3403,6 +3467,7 @@ document.getElementById("clearPwaConnBtn").addEventListener("click", () => {
   }
   savePwaConfig({ apiUrl: "", apiToken: "" });
   clearPwaSnapshotCache();
+  autoRefreshController.reset();
   setPwaPairError("");
   showToast("已清除此裝置的配對金鑰與本機快取快照");
   if (getRuntimeMode() === "pwa") {
@@ -3444,8 +3509,17 @@ document.getElementById("clearPwaConnBtn").addEventListener("click", () => {
     "serviceWorker" in navigator &&
     location.protocol.startsWith("http")
   ) {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker.register("./sw.js").then((reg) => {
+      swRegistration = reg;
+    }).catch(() => {});
   }
+
+  bindBrowserAutoRefresh(autoRefreshController, {
+    periodicIntervalMs: 300_000,
+    onForeground: () => {
+      if (swRegistration) swRegistration.update().catch(() => {});
+    }
+  });
 })();
 
 window.addEventListener("resize", () => {

@@ -1,10 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   PwaCloudApiError,
   encodePairingCode,
   formatMaskedExecUrl,
   hasPwaCloudBridge,
   parsePairingCode,
+  postPwaCloudApi,
   validateAppsScriptExecUrl
 } from "../src/services/pairing";
 
@@ -55,5 +56,26 @@ describe("PWA pairing bridge utilities", () => {
     const err = new PwaCloudApiError("unauth", { isUnauthorized: true });
     expect(err.isUnauthorized).toBe(true);
     expect(err.isMissingConfig).toBe(false);
+  });
+
+  it("posts cloud API requests with cache: 'no-store' to prevent stale Safari/WebKit responses", async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => ({
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, updatedAt: "2026-11-26 23:45:00" })
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const res = await postPwaCloudApi<{ ok: boolean; updatedAt: string }>(
+        { apiUrl: validExecUrl, apiToken: validToken },
+        "getPortfolioPayload"
+      );
+      expect(res.ok).toBe(true);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const init = fetchMock.mock.calls[0][1];
+      expect(init?.method).toBe("POST");
+      expect(init?.cache).toBe("no-store");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
