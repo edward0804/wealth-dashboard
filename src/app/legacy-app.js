@@ -17,6 +17,9 @@ import {
   buildDemoDashboardPayload
 } from "../services/demo";
 import {
+  createAppUpdater
+} from "../services/app-updater";
+import {
   bindBrowserAutoRefresh,
   createAutoRefreshController,
   formatShortSyncTime
@@ -198,6 +201,7 @@ function updatePwaModalUi() {
 function closeGasExportModal() {
   const el = document.getElementById("gasExportModal");
   if (el) el.classList.remove("open");
+  setTimeout(() => void appUpdater.flushPendingUpdate(), 0);
 }
 
 function openGasExportModal() {
@@ -216,6 +220,7 @@ function openPwaPairModal() {
 
 function closePwaPairModal() {
   document.getElementById("pwaPairModal").classList.remove("open");
+  setTimeout(() => void appUpdater.flushPendingUpdate(), 0);
 }
 
 function updateThemeBtnUi() {
@@ -2279,7 +2284,10 @@ function openWriteModal(mode = "trade", preset = {}) {
   }
 }
 
-function closeWriteModal() { document.getElementById("writeModal").classList.remove("open"); }
+function closeWriteModal() {
+  document.getElementById("writeModal").classList.remove("open");
+  setTimeout(() => void appUpdater.flushPendingUpdate(), 0);
+}
 
 function switchModalTab(wmode) {
   document.querySelectorAll("#modalModeGroup .seg-btn").forEach(b => b.classList.toggle("active", b.dataset.wmode === wmode));
@@ -2375,6 +2383,23 @@ function refreshAllViews() {
 
 let swRegistration = null;
 let localhostBackendAvailable = false;
+
+const appUpdater = createAppUpdater({
+  minCheckIntervalMs: 30_000,
+  reloadDelayMs: 350,
+  canCheck: () =>
+    getRuntimeMode() === "pwa" &&
+    typeof location !== "undefined" &&
+    location.protocol.startsWith("http"),
+  canReloadNow: () =>
+    typeof document === "undefined" || !document.querySelector(".modal-backdrop.open"),
+  updateServiceWorker: async () => {
+    if (swRegistration) await swRegistration.update();
+  },
+  onBeforeReload: () => {
+    showToast("✨ 偵測到新版 App，自動更新中...");
+  }
+});
 
 function setSyncUiBusy(isBusy, reason = "manual") {
   const btn = document.getElementById("syncBtn");
@@ -3509,15 +3534,26 @@ document.getElementById("clearPwaConnBtn").addEventListener("click", () => {
     "serviceWorker" in navigator &&
     location.protocol.startsWith("http")
   ) {
-    navigator.serviceWorker.register("./sw.js").then((reg) => {
+    const hadInitialController = Boolean(navigator.serviceWorker.controller);
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (hadInitialController) {
+        void appUpdater.handleControllerChange();
+      }
+    });
+    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).then((reg) => {
       swRegistration = reg;
+      reg.update().catch(() => {});
     }).catch(() => {});
   }
+
+  // Check for newer deployed build immediately on open and whenever returning to foreground
+  void appUpdater.checkForUpdate(true);
 
   bindBrowserAutoRefresh(autoRefreshController, {
     periodicIntervalMs: 300_000,
     onForeground: () => {
       if (swRegistration) swRegistration.update().catch(() => {});
+      void appUpdater.checkForUpdate();
     }
   });
 })();
