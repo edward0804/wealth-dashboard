@@ -512,4 +512,35 @@ describe("Apps Script Code.gs P0 security & validation", () => {
     expect(sheets["整體財務狀況"].rows[0][6]).toBe("Initial Shares");
     expect(sheets["整體財務狀況"].rows[0][7]).toBe("Initial Cost");
   });
+
+  it("acquires and always releases LockService script lock across all mutating endpoints", () => {
+    const { ctx, scriptProps, lockCalls } = loadGasSandbox();
+    const token = "d".repeat(64);
+    scriptProps.set("PWA_API_TOKEN", token);
+
+    ctx.submitTrade(
+      {
+        market: "TW",
+        side: "買入",
+        tradeType: "一次買入",
+        date: "2026-03-02",
+        ticker: "TPE:0050",
+        price: "55",
+        shares: "100"
+      },
+      token
+    );
+    ctx.fillPendingDca({ rowNumber: 3, price: 54 }, token);
+    ctx.updateCashBalance({ accountName: "台幣活存", amount: 120000 }, token);
+    ctx.updateInitialCost({ holdingName: "0050", initQty: 500, initAvgCost: 46 }, token);
+    ctx.recordDailyHistorySnapshot();
+
+    expect(lockCalls.waitLock).toBe(5);
+    expect(lockCalls.releaseLock).toBe(5);
+
+    // Lock must still be released when an inner write throws
+    expect(() => ctx.updateCashBalance({ accountName: "不存在的帳戶", amount: 100 }, token)).toThrow();
+    expect(lockCalls.waitLock).toBe(6);
+    expect(lockCalls.releaseLock).toBe(6);
+  });
 });

@@ -20,9 +20,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.parse
 import urllib.request
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -30,6 +31,15 @@ PUBLIC_DIR = BASE_DIR / "public"
 DATA_FILE = BASE_DIR / "data" / "sheet_data.json"
 FORMULAS_FILE = BASE_DIR / "data" / "overview_formulas.json"
 META_FILE = BASE_DIR / "data" / "meta.json"
+STATE_LOCK = threading.RLock()
+MAX_BODY_BYTES = 1024 * 1024  # 1 MB
+
+
+class HttpRequestError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
 SHEET_NAMES = [
     "每月薪資明細",
@@ -94,8 +104,29 @@ US_TRADE_HEADER_SPECS = [
     {"key": "amount", "aliases": ["金額(USD)", "金額", "總額", "Amount", "Total"], "anti": [], "fallback": 4},
     {"key": "price", "aliases": ["成交股價(USD)", "成交股價", "股價", "價格", "單價", "Price"], "anti": [], "fallback": 5},
     {"key": "shares", "aliases": ["股數", "數量", "Shares", "Qty"], "anti": [], "fallback": 6},
-    {"key": "note", "aliases": ["備註", "說明", "Note", "Memo"], "anti": [], "fallback": -1},
+    {"key": "note", "aliases": ["備註", "說明", "Note", "Memo"], "anti": [], "fallback": 7},
+    {"key": "fxRate", "aliases": ["匯率", "參考匯率", "美金匯率", "FX", "USDTWD"], "anti": [], "fallback": 8},
 ]
+
+HISTORY_HEADER_SPECS = [
+    {"key": "date", "aliases": ["日期", "Date"], "anti": [], "fallback": 0},
+    {"key": "tw", "aliases": ["台股資產", "台股部位", "台股市值", "台股淨值", "台股", "TW"], "anti": [], "fallback": 1},
+    {"key": "us", "aliases": ["美股資產", "美股部位", "美股市值", "美股淨值", "美股", "US"], "anti": [], "fallback": 2},
+    {"key": "total", "aliases": ["總資產", "總淨值", "淨值總額", "淨值", "當前總資產", "總值", "Total"], "anti": [], "fallback": 3},
+]
+
+RSU_HEADER_SPECS = [
+    {"key": "date", "aliases": ["歸屬日期", "歸屬日", "日期", "Vest Date", "Date"], "anti": [], "fallback": 0},
+    {"key": "ticker", "aliases": ["股票代碼", "標的", "代碼", "Ticker", "Symbol"], "anti": [], "fallback": 1},
+    {"key": "shares", "aliases": ["股數", "數量", "歸屬股數", "Shares", "Qty"], "anti": [], "fallback": 2},
+    {"key": "status", "aliases": ["狀態", "歸屬狀態", "Status"], "anti": [], "fallback": 3},
+]
+
+NON_TICKER_WORDS = {
+    "USD", "TWD", "JPY", "EUR", "GBP", "HKD", "CNY",
+    "ETF", "DEMO", "BANK", "ATM", "RSU", "DCA", "XIRR", "NAV", "APP",
+    "FX", "CASH", "API", "PWA", "NOTE", "MEMO", "TODO", "TEST",
+}
 
 
 def _norm_hdr(val: object) -> str:
@@ -145,7 +176,12 @@ def resolve_header_map(header_row: list | None, specs: list[dict]) -> dict[str, 
 
     for sp in specs:
         if sp["key"] not in col_map:
-            col_map[sp["key"]] = sp["fallback"]
+            fb = sp["fallback"]
+            if fb >= 0 and fb not in used:
+                col_map[sp["key"]] = fb
+                used.add(fb)
+            else:
+                col_map[sp["key"]] = -1
     return col_map
 
 
@@ -228,20 +264,37 @@ def load_overview_formulas() -> list[list]:
     return []
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def save_sheets(sheets: dict, source: str, overview_formulas: list | None = None) -> dict:
-    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    DATA_FILE.write_text(json.dumps(sheets, ensure_ascii=False, indent=2), encoding="utf-8")
-    if overview_formulas is not None:
-        FORMULAS_FILE.write_text(json.dumps(overview_formulas, ensure_ascii=False, indent=2), encoding="utf-8")
-    meta = {
-        "updatedAt": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "source": source,
-    }
-    sid = get_spreadsheet_id()
-    if sid:
-        meta["spreadsheetId"] = sid
-    META_FILE.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    return meta
+    with STATE_LOCK:
+        _atomic_write_text(DATA_FILE, json.dumps(sheets, ensure_ascii=False, indent=2))
+        if overview_formulas is not None:
+            _atomic_write_text(FORMULAS_FILE, json.dumps(overview_formulas, ensure_ascii=False, indent=2))
+        meta = {
+            "updatedAt": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "source": source,
+        }
+        sid = get_spreadsheet_id()
+        if sid:
+            meta["spreadsheetId"] = sid
+        _atomic_write_text(META_FILE, json.dumps(meta, ensure_ascii=False, indent=2))
+        return meta
 
 
 def get_gsheets_exe() -> str | None:
@@ -340,11 +393,13 @@ def extract_row_ticker(formula_row: list, col_map: dict[str, int] | None = None)
     if m_b:
         return m_b.group(1).strip().upper()
 
-    # 3. Inspect note (e.g. 以當日TPE:2330股價計)
+    # 3. Inspect note (e.g. 以當日TPE:2330股價計), ignoring common non-ticker words
     col_f = str(formula_row[note_idx]).strip() if 0 <= note_idx < len(formula_row) else ""
-    m_f = re.search(r"(TPE:[A-Z0-9]+|[A-Z]{2,5})", col_f)
-    if m_f and col_c != "":
-        return m_f.group(1).upper()
+    if col_c != "":
+        for m_f in re.finditer(r"(?:TPE:[A-Z0-9]+|(?<![A-Za-z0-9])[A-Z]{2,5}(?![A-Za-z0-9]))", col_f):
+            cand = m_f.group(0).upper()
+            if cand not in NON_TICKER_WORDS:
+                return cand
 
     return None
 
@@ -375,7 +430,7 @@ def sync_via_gsheets_cli() -> tuple[dict | None, list | None]:
 
     ov_title = resolve_sheet_title_by_role(list(sheets.keys()), "overview") or "整體財務狀況"
     ov_formulas = run_gsheets_json(
-        ["readonly", "read", sheet_id, f"{_qsheet(ov_title)}!A1:Z60", "--value-render-option", "FORMULA", "--json"]
+        ["readonly", "read", sheet_id, f"{_qsheet(ov_title)}!A:Z", "--value-render-option", "FORMULA", "--json"]
     )
     return (sheets if sheets else None), ov_formulas
 
@@ -481,6 +536,55 @@ def parse_sum_range(formula_str: str, col_letter: str = "D") -> tuple[int, int] 
     return int(m.group(1)), int(m.group(2))
 
 
+def compute_overview_row_shifts(
+    market: str,
+    tw_range: tuple[int, int],
+    us_range: tuple[int, int],
+    tw_sum_row: int,
+    us_sum_row: int,
+    total_row: int,
+    lev_row: int | None,
+) -> dict[str, int | None]:
+    after_row = tw_range[1] if market == "TW" else us_range[1]
+    insert_idx_0 = after_row
+    new_row = after_row + 1
+    if market == "TW":
+        new_tw_start, new_tw_end = tw_range[0], tw_range[1] + 1
+        new_us_start = us_range[0] + 1 if us_range[0] > after_row else us_range[0]
+        new_us_end = us_range[1] + 1 if us_range[1] > after_row else us_range[1]
+    else:
+        new_tw_start = tw_range[0] + 1 if tw_range[0] > after_row else tw_range[0]
+        new_tw_end = tw_range[1] + 1 if tw_range[1] > after_row else tw_range[1]
+        new_us_start, new_us_end = us_range[0], us_range[1] + 1
+
+    return {
+        "after_row": after_row,
+        "insert_idx_0": insert_idx_0,
+        "new_row": new_row,
+        "new_tw_start": new_tw_start,
+        "new_tw_end": new_tw_end,
+        "new_us_start": new_us_start,
+        "new_us_end": new_us_end,
+        "total_end_row": max(new_tw_end, new_us_end),
+        "tw_sum_row_after": tw_sum_row + 1 if tw_sum_row > after_row else tw_sum_row,
+        "us_sum_row_after": us_sum_row + 1 if us_sum_row > after_row else us_sum_row,
+        "total_row_after": total_row + 1 if total_row > after_row else total_row,
+        "lev_row_after": (lev_row + 1 if lev_row > after_row else lev_row) if lev_row else None,
+    }
+
+
+def build_cash_cell_value(account_name: str, amount: float, existing_formula: str = "") -> object:
+    amt_clean: object = int(amount) if amount.is_integer() else round(amount, 2)
+    fx_match = re.search(r'GOOGLEFINANCE\(\s*"CURRENCY:([A-Z]{6})"\s*\)', str(existing_formula or ""), re.IGNORECASE)
+    if fx_match:
+        return f'={amt_clean} * GOOGLEFINANCE("CURRENCY:{fx_match.group(1).upper()}")'
+    if "日圓" in account_name or "日幣" in account_name or "JPY" in account_name.upper():
+        return f'={amt_clean} * GOOGLEFINANCE("CURRENCY:JPYTWD")'
+    if "美金" in account_name or "美元" in account_name or "USD" in account_name.upper():
+        return f'={amt_clean} * GOOGLEFINANCE("CURRENCY:USDTWD")'
+    return amt_clean
+
+
 def auto_insert_new_overview_holding(
     market: str,
     ticker: str,
@@ -556,21 +660,26 @@ def auto_insert_new_overview_holding(
     if not tw_range or not us_range or not total_row or not tw_sum_row or not us_sum_row:
         raise RuntimeError(f"無法解析《{ov_name}》的台/美股加總範圍，請手動於總表新增列。")
 
-    if market == "TW":
-        insert_idx_0 = tw_range[1]
-        new_row = tw_range[1] + 1
-        new_tw_start, new_tw_end = tw_range[0], tw_range[1] + 1
-        new_us_start, new_us_end = us_range[0] + 1, us_range[1] + 1
-    else:
-        insert_idx_0 = us_range[1]
-        new_row = us_range[1] + 1
-        new_tw_start, new_tw_end = tw_range[0], tw_range[1]
-        new_us_start, new_us_end = us_range[0], us_range[1] + 1
-
-    tw_sum_row_after = tw_sum_row + 1
-    us_sum_row_after = us_sum_row + 1
-    total_row_after = total_row + 1
-    lev_row_after = (lev_row + 1) if lev_row else None
+    shifts = compute_overview_row_shifts(
+        market=market,
+        tw_range=tw_range,
+        us_range=us_range,
+        tw_sum_row=tw_sum_row,
+        us_sum_row=us_sum_row,
+        total_row=total_row,
+        lev_row=lev_row,
+    )
+    insert_idx_0 = int(shifts["insert_idx_0"])  # type: ignore[arg-type]
+    new_row = int(shifts["new_row"])  # type: ignore[arg-type]
+    new_tw_start = int(shifts["new_tw_start"])  # type: ignore[arg-type]
+    new_tw_end = int(shifts["new_tw_end"])  # type: ignore[arg-type]
+    new_us_start = int(shifts["new_us_start"])  # type: ignore[arg-type]
+    new_us_end = int(shifts["new_us_end"])  # type: ignore[arg-type]
+    total_end_row = int(shifts["total_end_row"])  # type: ignore[arg-type]
+    tw_sum_row_after = int(shifts["tw_sum_row_after"])  # type: ignore[arg-type]
+    us_sum_row_after = int(shifts["us_sum_row_after"])  # type: ignore[arg-type]
+    total_row_after = int(shifts["total_row_after"])  # type: ignore[arg-type]
+    lev_row_after = shifts["lev_row_after"]
 
     # 1. Insert 1 row inheriting band/table style from the row above
     run_gsheets_raw_batch(
@@ -636,15 +745,18 @@ def auto_insert_new_overview_holding(
             {
                 "op": "write",
                 "range": f"{qov}!{val_l}{total_row_after}",
-                "data": [[f"=SUM({val_l}2:{val_l}{new_us_end})"]],
-            },
-            {
-                "op": "write",
-                "range": f"{qov}!{wt_l}{total_row_after}",
-                "data": [[f"=SUM({wt_l}2:{wt_l}{new_us_end})"]],
+                "data": [[f"=SUM({val_l}2:{val_l}{total_end_row})"]],
             },
         ]
     )
+    if wt_idx >= 0:
+        ops.append(
+            {
+                "op": "write",
+                "range": f"{qov}!{wt_l}{total_row_after}",
+                "data": [[f"=SUM({wt_l}2:{wt_l}{total_end_row})"]],
+            }
+        )
 
     if is_leveraged_2x and lev_row_after:
         shifted = run_gsheets_json(
@@ -795,7 +907,7 @@ def handle_add_trade(payload: dict) -> dict:
     # Dynamically inspect overview formulas via header map
     ov_title = resolve_sheet_title_by_role(sheet_titles, "overview") or "整體財務狀況"
     ov_formulas = run_gsheets_json(
-        ["readonly", "read", sid, f"{_qsheet(ov_title)}!A1:Z60", "--value-render-option", "FORMULA", "--json"]
+        ["readonly", "read", sid, f"{_qsheet(ov_title)}!A:Z", "--value-render-option", "FORMULA", "--json"]
     )
     ov_map = resolve_header_map(ov_formulas[0] if ov_formulas else None, OVERVIEW_HEADER_SPECS)
     ov_name_idx = ov_map["name"]
@@ -914,7 +1026,7 @@ def handle_update_cash(payload: dict) -> dict:
     qov = _qsheet(ov_title)
 
     ov_formulas = run_gsheets_json(
-        ["readonly", "read", sid, f"{qov}!A1:Z30", "--value-render-option", "FORMULA", "--json"]
+        ["readonly", "read", sid, f"{qov}!A:Z", "--value-render-option", "FORMULA", "--json"]
     )
     ov_map = resolve_header_map(ov_formulas[0] if ov_formulas else None, OVERVIEW_HEADER_SPECS)
     name_idx = ov_map["name"]
@@ -924,23 +1036,19 @@ def handle_update_cash(payload: dict) -> dict:
     note_l = col_idx_to_letter(note_idx)
 
     target_row = None
+    existing_formula = ""
     for idx, r in enumerate(ov_formulas):
         if idx == 0 or not r or name_idx >= len(r):
             continue
         if str(r[name_idx]).strip() == account_name:
             target_row = idx + 1
+            existing_formula = str(r[val_idx]) if 0 <= val_idx < len(r) else ""
             break
 
     if target_row is None:
         raise ValueError(f"在《{ov_title}》中找不到「{account_name}」")
 
-    amt_clean: object = int(amount) if amount.is_integer() else round(amount, 2)
-    if "日圓" in account_name or "JPY" in account_name.upper():
-        d_cell: object = f'={amt_clean} * GOOGLEFINANCE("CURRENCY:JPYTWD")'
-    elif "美金" in account_name or "USD" in account_name.upper():
-        d_cell = f'= {amt_clean} * GOOGLEFINANCE("CURRENCY:USDTWD")'
-    else:
-        d_cell = amt_clean
+    d_cell = build_cash_cell_value(account_name, amount, existing_formula)
 
     ops = [{"op": "write", "range": f"{qov}!{val_l}{target_row}", "data": [[d_cell]]}]
     if update_note and note_idx >= 0:
@@ -988,7 +1096,7 @@ def handle_update_initial_cost(payload: dict) -> dict:
     qov = _qsheet(ov_title)
 
     ov_rows = run_gsheets_json(
-        ["readonly", "read", sid, f"{qov}!A1:Z60", "--json"]
+        ["readonly", "read", sid, f"{qov}!A:Z", "--json"]
     )
     hdr = ov_rows[0] if ov_rows else []
     ov_map = resolve_header_map(hdr, OVERVIEW_HEADER_SPECS)
@@ -1053,8 +1161,57 @@ def handle_update_initial_cost(payload: dict) -> dict:
     }
 
 
-class ReusableHTTPServer(HTTPServer):
+def validate_csrf_headers(headers: object, server_port: int) -> None:
+    """Enforce JSON Content-Type and loopback Host/Origin/Referer on local POST /api/* endpoints."""
+    get_hdr = getattr(headers, "get", None)
+    if not callable(get_hdr):
+        raise HttpRequestError(403, "缺少必要請求標頭")
+
+    # 1. Validate Host header (prevent DNS rebinding)
+    host_raw = str(get_hdr("Host", "") or "").strip().lower()
+    allowed_hosts = {
+        f"127.0.0.1:{server_port}",
+        f"localhost:{server_port}",
+        f"[::1]:{server_port}",
+    }
+    if server_port == 80:
+        allowed_hosts.update({"127.0.0.1", "localhost", "[::1]"})
+    if not host_raw or host_raw not in allowed_hosts:
+        raise HttpRequestError(403, f"不合法的 Host 標頭：{host_raw or '(empty)'}")
+
+    # 2. Require application/json Content-Type (blocks CORS simple requests such as text/plain)
+    ctype_raw = str(get_hdr("Content-Type", "") or "")
+    media_type = ctype_raw.split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        raise HttpRequestError(415, "POST API 必須使用 Content-Type: application/json")
+
+    # 3. Validate Origin / Referer against loopback origin on this server's port
+    allowed_origins = {
+        f"http://127.0.0.1:{server_port}",
+        f"http://localhost:{server_port}",
+        f"http://[::1]:{server_port}",
+    }
+    if server_port == 80:
+        allowed_origins.update({"http://127.0.0.1", "http://localhost", "http://[::1]"})
+
+    origin_raw = get_hdr("Origin")
+    if origin_raw is not None:
+        origin_clean = str(origin_raw).strip().lower()
+        if origin_clean not in allowed_origins:
+            raise HttpRequestError(403, f"拒絕跨站 Origin 請求：{origin_clean or '(empty)'}")
+
+    referer_raw = get_hdr("Referer")
+    if referer_raw is not None:
+        ref_str = str(referer_raw).strip()
+        parsed_ref = urllib.parse.urlsplit(ref_str)
+        ref_origin = f"{parsed_ref.scheme.lower()}://{parsed_ref.netloc.lower()}" if parsed_ref.scheme and parsed_ref.netloc else ""
+        if ref_origin not in allowed_origins:
+            raise HttpRequestError(403, f"拒絕跨站 Referer 請求：{ref_origin or '(invalid)'}")
+
+
+class ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
 
 class DashboardHandler(SimpleHTTPRequestHandler):
@@ -1071,16 +1228,48 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json_body(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or str(raw_len).strip() == "":
             return {}
-        raw = self.rfile.read(length).decode("utf-8")
-        return json.loads(raw)
+        try:
+            length = int(str(raw_len).strip())
+        except ValueError as exc:
+            raise HttpRequestError(400, "Content-Length 標頭格式無效") from exc
+        if length < 0:
+            raise HttpRequestError(400, "Content-Length 不可為負數")
+        if length > MAX_BODY_BYTES:
+            raise HttpRequestError(413, f"請求內容超過上限（最大 {MAX_BODY_BYTES // 1024} KB）")
+        if length == 0:
+            return {}
+        try:
+            raw = self.rfile.read(length).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise HttpRequestError(400, "請求內容不是有效的 UTF-8 編碼") from exc
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise HttpRequestError(400, f"JSON 格式錯誤：{exc.msg}") from exc
+        if not isinstance(data, dict):
+            raise HttpRequestError(400, "JSON 請求主體必須為物件")
+        return data
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/data":
-            sheets = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+            if not DATA_FILE.exists():
+                self._send_json(
+                    {
+                        "ok": False,
+                        "error": "本機尚未同步試算表快取（找不到 data/sheet_data.json），請先設定 SPREADSHEET_ID 並執行同步。",
+                    },
+                    status=404,
+                )
+                return
+            try:
+                sheets = json.loads(DATA_FILE.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                self._send_json({"ok": False, "error": f"讀取本機快取失敗：{exc}"}, status=500)
+                return
             meta = load_meta()
             sheet_id = get_spreadsheet_id()
             self._send_json(
@@ -1100,6 +1289,9 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/apps-script-bundle":
             code_gs_path = BASE_DIR / "apps-script" / "Code.gs"
             index_html_path = BASE_DIR / "apps-script" / "Index.html"
+            if not code_gs_path.exists() or not index_html_path.exists():
+                self._send_json({"ok": False, "error": "找不到 Apps Script 產物檔案，請先執行 npm run build。"}, status=404)
+                return
             self._send_json(
                 {
                     "ok": True,
@@ -1113,7 +1305,12 @@ class DashboardHandler(SimpleHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         try:
+            if parsed.path.startswith("/api/"):
+                server_port = int(getattr(self.server, "server_port", 8765))
+                validate_csrf_headers(self.headers, server_port)
+
             if parsed.path == "/api/sync":
+                self._read_json_body()
                 errors = []
                 sheets = None
                 ov_formulas = None
@@ -1150,7 +1347,7 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                             "sheets": sheets,
                         }
                     )
-                else:
+                elif DATA_FILE.exists():
                     cached = json.loads(DATA_FILE.read_text(encoding="utf-8"))
                     meta = load_meta()
                     sheet_id = get_spreadsheet_id()
@@ -1169,33 +1366,49 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                             "sheets": cached,
                         }
                     )
+                else:
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "synced": False,
+                            "error": "無法連線遠端試算表且本機尚無快取檔案。"
+                            + (f" ({'; '.join(errors)})" if errors else ""),
+                        },
+                        status=503,
+                    )
                 return
 
             if parsed.path == "/api/trade":
                 body = self._read_json_body()
-                res = handle_add_trade(body)
+                with STATE_LOCK:
+                    res = handle_add_trade(body)
                 self._send_json(res)
                 return
 
             if parsed.path == "/api/fill-dca":
                 body = self._read_json_body()
-                res = handle_fill_dca(body)
+                with STATE_LOCK:
+                    res = handle_fill_dca(body)
                 self._send_json(res)
                 return
 
             if parsed.path == "/api/cash":
                 body = self._read_json_body()
-                res = handle_update_cash(body)
+                with STATE_LOCK:
+                    res = handle_update_cash(body)
                 self._send_json(res)
                 return
 
             if parsed.path == "/api/initial-cost":
                 body = self._read_json_body()
-                res = handle_update_initial_cost(body)
+                with STATE_LOCK:
+                    res = handle_update_initial_cost(body)
                 self._send_json(res)
                 return
 
             self._send_json({"ok": False, "error": "Not found"}, status=404)
+        except HttpRequestError as hre:
+            self._send_json({"ok": False, "error": hre.message}, status=hre.status)
         except ValueError as ve:
             self._send_json({"ok": False, "error": str(ve)}, status=400)
         except Exception as exc:

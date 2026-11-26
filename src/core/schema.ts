@@ -53,21 +53,28 @@ export const US_TRADE_HEADER_SPECS: HeaderSpec[] = [
   { key: "price", aliases: ["成交股價(USD)", "成交股價", "股價", "價格", "單價", "Price"], anti: [], fallback: 5 },
   { key: "shares", aliases: ["股數", "數量", "Shares", "Qty"], anti: [], fallback: 6 },
   { key: "note", aliases: ["備註", "說明", "Note", "Memo"], anti: [], fallback: 7 },
-  { key: "fxRate", aliases: ["匯率", "美金匯率", "FX", "USDTWD"], anti: [], fallback: 8 }
+  { key: "fxRate", aliases: ["匯率", "參考匯率", "美金匯率", "FX", "USDTWD"], anti: [], fallback: 8 }
 ];
 
 export const HISTORY_HEADER_SPECS: HeaderSpec[] = [
   { key: "date", aliases: ["日期", "Date"], anti: [], fallback: 0 },
-  { key: "tw", aliases: ["台股資產", "台股市值", "台股淨值", "台股", "TW"], anti: [], fallback: 1 },
-  { key: "us", aliases: ["美股資產", "美股市值", "美股淨值", "美股", "US"], anti: [], fallback: 2 },
-  { key: "total", aliases: ["總資產", "總淨值", "淨值總額", "總值", "Total"], anti: [], fallback: 3 }
+  { key: "tw", aliases: ["台股資產", "台股部位", "台股市值", "台股淨值", "台股", "TW"], anti: [], fallback: 1 },
+  { key: "us", aliases: ["美股資產", "美股部位", "美股市值", "美股淨值", "美股", "US"], anti: [], fallback: 2 },
+  { key: "total", aliases: ["總資產", "總淨值", "淨值總額", "淨值", "當前總資產", "總值", "Total"], anti: [], fallback: 3 }
 ];
 
 export const RSU_HEADER_SPECS: HeaderSpec[] = [
-  { key: "date", aliases: ["歸屬日期", "日期", "Vest Date", "Date"], anti: [], fallback: 0 },
-  { key: "ticker", aliases: ["股票代碼", "代碼", "Ticker", "Symbol"], anti: [], fallback: 1 },
-  { key: "shares", aliases: ["股數", "歸屬股數", "Shares", "Qty"], anti: [], fallback: 2 }
+  { key: "date", aliases: ["歸屬日期", "歸屬日", "日期", "Vest Date", "Date"], anti: [], fallback: 0 },
+  { key: "ticker", aliases: ["股票代碼", "標的", "代碼", "Ticker", "Symbol"], anti: [], fallback: 1 },
+  { key: "shares", aliases: ["股數", "數量", "歸屬股數", "Shares", "Qty"], anti: [], fallback: 2 },
+  { key: "status", aliases: ["狀態", "歸屬狀態", "Status"], anti: [], fallback: 3 }
 ];
+
+const NON_TICKER_WORDS = new Set([
+  "USD", "TWD", "JPY", "EUR", "GBP", "HKD", "CNY",
+  "ETF", "DEMO", "BANK", "ATM", "RSU", "DCA", "XIRR", "NAV", "APP",
+  "FX", "CASH", "API", "PWA", "NOTE", "MEMO", "TODO", "TEST"
+]);
 
 export function normHeaderText(val: unknown): string {
   return String(val === null || val === undefined ? "" : val)
@@ -149,9 +156,16 @@ export function resolveHeaderMap(
     }
   }
 
-  // Pass 3: deterministic fallback
+  // Pass 3: non-colliding deterministic fallback
   for (const sp of specs) {
-    if (colMap[sp.key] === undefined) colMap[sp.key] = sp.fallback;
+    if (colMap[sp.key] === undefined) {
+      if (sp.fallback >= 0 && !used.has(sp.fallback)) {
+        colMap[sp.key] = sp.fallback;
+        used.add(sp.fallback);
+      } else {
+        colMap[sp.key] = -1;
+      }
+    }
   }
   return colMap;
 }
@@ -195,9 +209,17 @@ export function extractRowMeta(
     if (mB) ticker = mB[1].trim().toUpperCase();
   }
   if (!ticker && unitStr !== "") {
-    const mNote = note.match(/(TPE:[A-Z0-9]+|[A-Z]{2,5})/);
-    if (mNote) ticker = mNote[1].toUpperCase();
-    else if (/^[A-Z]{1,5}$/.test(name)) ticker = name;
+    const matches = note.match(/(?:TPE:[A-Z0-9]+|\b[A-Z]{2,5}\b)/g) || [];
+    for (const rawCand of matches) {
+      const cand = rawCand.toUpperCase();
+      if (!NON_TICKER_WORDS.has(cand)) {
+        ticker = cand;
+        break;
+      }
+    }
+    if (!ticker && /^[A-Z]{1,5}$/.test(name) && !NON_TICKER_WORDS.has(name)) {
+      ticker = name;
+    }
   }
 
   const hasSumifs = bForm.startsWith("=");
@@ -268,7 +290,7 @@ export function adaptSheetsToCanonical(
 
   let fxHintFromUs = 0;
   const usTrades = (usEntry.rows || []).slice(1).map((r, i) => {
-    const fxCand = parseNum(readRowCell(r, usMap.fxRate)) || parseNum(r && r[8]);
+    const fxCand = usMap.fxRate >= 0 ? parseNum(readRowCell(r, usMap.fxRate)) : 0;
     if (!fxHintFromUs && fxCand > 10 && fxCand < 100) fxHintFromUs = fxCand;
     return {
       sheetName: usEntry.name,

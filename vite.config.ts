@@ -17,13 +17,35 @@ function collectFilesRecursive(dir: string, baseDir: string): string[] {
   return out.sort();
 }
 
-function computeSrcBuildVersion(srcDir: string): string {
+function computeSrcBuildVersion(rootDir: string): string {
+  const srcDir = path.resolve(rootDir, "src");
   const hash = crypto.createHash("sha256");
   const files = collectFilesRecursive(srcDir, srcDir);
   for (const rel of files) {
-    hash.update(rel);
+    hash.update(`src/${rel}`);
     hash.update("\0");
     hash.update(fs.readFileSync(path.join(srcDir, rel)));
+    hash.update("\0");
+  }
+
+  const extraInputs: ReadonlyArray<{ rel: string; stripCacheName?: boolean }> = [
+    { rel: "apps-script/Code.gs" },
+    { rel: "public/manifest.json" },
+    { rel: "public/sw.js", stripCacheName: true }
+  ];
+  for (const item of extraInputs) {
+    const fullPath = path.resolve(rootDir, item.rel);
+    if (!fs.existsSync(fullPath)) continue;
+    hash.update(item.rel);
+    hash.update("\0");
+    if (item.stripCacheName) {
+      const content = fs
+        .readFileSync(fullPath, "utf8")
+        .replace(/^const CACHE_NAME = "wealth-pwa-shell-[^"]+";\r?\n?/m, "");
+      hash.update(content, "utf8");
+    } else {
+      hash.update(fs.readFileSync(fullPath));
+    }
     hash.update("\0");
   }
   return hash.digest("hex").slice(0, 12);
@@ -47,6 +69,14 @@ function syncDualTargetsPlugin(buildVersion: string): Plugin {
       for (const dest of targets) {
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.writeFileSync(dest, html, "utf8");
+      }
+
+      // Automatically sync Apps Script backend Code.gs into public/gas/Code.gs (single source of truth)
+      const gasSrcPath = path.resolve(rootDir, "apps-script/Code.gs");
+      const gasPublicPath = path.resolve(rootDir, "public/gas/Code.gs");
+      if (fs.existsSync(gasSrcPath)) {
+        fs.mkdirSync(path.dirname(gasPublicPath), { recursive: true });
+        fs.writeFileSync(gasPublicPath, fs.readFileSync(gasSrcPath, "utf8"), "utf8");
       }
 
       // Emit deterministic PWA build version manifest for zero-reinstall OTA self-updates
@@ -73,7 +103,7 @@ function syncDualTargetsPlugin(buildVersion: string): Plugin {
   };
 }
 
-const buildVersion = computeSrcBuildVersion(path.resolve(import.meta.dirname, "src"));
+const buildVersion = computeSrcBuildVersion(import.meta.dirname);
 
 export default defineConfig({
   root: "src",
@@ -85,7 +115,7 @@ export default defineConfig({
   build: {
     outDir: "../dist",
     emptyOutDir: true,
-    minify: false,
+    minify: true,
     cssCodeSplit: false,
     modulePreload: false,
     assetsInlineLimit: 100000000

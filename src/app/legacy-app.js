@@ -2498,7 +2498,12 @@ async function syncLivePortfolio(reason = "manual") {
 
     // Localhost mode (server.py)
     try {
-      const resp = await fetch("/api/sync", { method: "POST", cache: "no-store" });
+      const resp = await fetch("/api/sync", {
+        method: "POST",
+        cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       applyPayloadToState(
@@ -2636,7 +2641,7 @@ async function copyGasFile(which) {
       if (which === "code" && !content.includes("getPortfolioPayload")) {
         throw new Error("載入的 Code.gs 內容格式異常");
       }
-      if (which !== "code" && !content.includes("<!DOCTYPE html>")) {
+      if (which !== "code" && !/<!doctype html>/i.test(content)) {
         throw new Error("載入的 Index.html 內容格式異常");
       }
     }
