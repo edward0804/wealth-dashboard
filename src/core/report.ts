@@ -1,5 +1,5 @@
 import type { DashboardModel, HistoryPoint, MonthReportStats } from "../types/sheets";
-import { todayIsoStr } from "../utils/dates";
+import { toIsoDateStr, todayIsoStr } from "../utils/dates";
 import { formatPctValue, formatTwdValue, formatUsdValue } from "../utils/formatters";
 import { computeXirrComparison } from "./xirr-analysis";
 
@@ -25,10 +25,17 @@ export function computeMonthReportStats(
 ): MonthReportStats {
   const nowYm = todayIso.slice(0, 7);
   const isCurrentMonth = ym === nowYm;
-  const monthPts = (m.history || []).filter((p) => p.dateIso && p.dateIso.slice(0, 7) === ym);
+
+  // Always sort history chronologically ascending before slicing month boundaries
+  const sortedHistory = (m.history || [])
+    .filter((p) => Boolean(p && p.dateIso))
+    .slice()
+    .sort((a, b) => (a.dateIso < b.dateIso ? -1 : a.dateIso > b.dateIso ? 1 : 0));
+
+  const monthPts = sortedHistory.filter((p) => p.dateIso.slice(0, 7) === ym);
   let prevEndPt: HistoryPoint | null = null;
-  for (const p of m.history || []) {
-    if (p.dateIso && p.dateIso.slice(0, 7) < ym) prevEndPt = p;
+  for (const p of sortedHistory) {
+    if (p.dateIso.slice(0, 7) < ym) prevEndPt = p;
   }
 
   const startVal = prevEndPt ? prevEndPt.total : monthPts.length ? monthPts[0].total : m.totalAssets;
@@ -42,15 +49,15 @@ export function computeMonthReportStats(
   const cashVal = endPt ? Math.max(0, endPt.total - endPt.tw - endPt.us) : m.cashTotal;
 
   let peakUpToYm = endVal;
-  for (const p of m.history || []) {
-    if (p.dateIso && p.dateIso.slice(0, 7) <= ym && p.total > peakUpToYm) peakUpToYm = p.total;
+  for (const p of sortedHistory) {
+    if (p.dateIso.slice(0, 7) <= ym && p.total > peakUpToYm) peakUpToYm = p.total;
   }
   const ddPct = peakUpToYm > 0 ? ((endVal - peakUpToYm) / peakUpToYm) * 100 : 0;
 
   const trades = m.allTradeLogs
     .filter((l) => l.dateIso && l.dateIso.slice(0, 7) === ym && !l.isPendingQty)
     .slice()
-    .sort((a, b) => a.dateSort - b.dateSort);
+    .sort((a, b) => a.dateSort - b.dateSort || a.sheetRow - b.sheetRow);
 
   let twBuy = 0;
   let twSell = 0;
@@ -67,11 +74,32 @@ export function computeMonthReportStats(
   }
 
   const [yNum, mNum] = ym.split("-").map(Number);
-  const nextDate = new Date(yNum, mNum, 1);
-  const nextYm = `${nextDate.getFullYear()}-${String(nextDate.getMonth() + 1).padStart(2, "0")}`;
+  const nextYm =
+    Number.isFinite(yNum) && Number.isFinite(mNum)
+      ? toIsoDateStr(new Date(Date.UTC(yNum, mNum, 1))).slice(0, 7)
+      : "";
   const nextMonthVests = (m.rsuVests || []).filter((v) => v.dateIso && v.dateIso.slice(0, 7) === nextYm);
 
-  const xirrSnap = computeXirrComparison(m, "HIST_ALL", todayIso);
+  // Bound historical months to the target month's cutoff date so future trades/snapshots never leak in
+  const monthLastIso =
+    Number.isFinite(yNum) && Number.isFinite(mNum)
+      ? toIsoDateStr(new Date(Date.UTC(yNum, mNum, 0)))
+      : todayIso;
+  const cutoffIso = ym < nowYm ? (endPt ? endPt.dateIso : monthLastIso) : todayIso;
+  const boundedModel: DashboardModel =
+    ym < nowYm
+      ? {
+          ...m,
+          history: sortedHistory.filter((p) => p.dateIso <= cutoffIso),
+          allTradeLogs: (m.allTradeLogs || []).filter((l) => !l.dateIso || l.dateIso <= cutoffIso),
+          rsuVests: (m.rsuVests || []).filter((v) => !v.dateIso || v.dateIso <= cutoffIso)
+        }
+      : {
+          ...m,
+          history: sortedHistory
+        };
+
+  const xirrSnap = computeXirrComparison(boundedModel, "HIST_ALL", cutoffIso);
   const b5050 = xirrSnap.benchResults["BLEND_50_50"];
 
   return {
@@ -94,8 +122,8 @@ export function computeMonthReportStats(
     usSellUsd,
     nextMonthVests,
     portXirrPct: xirrSnap.portXirrPct,
-    bench5050XirrPct: b5050 ? b5050.xirrPct : null,
-    alpha5050Twd: b5050 ? b5050.diffTwd : 0
+    bench5050XirrPct: b5050 && !b5050.unavailable ? b5050.xirrPct : null,
+    alpha5050Twd: b5050 && !b5050.unavailable && b5050.diffTwd !== null ? b5050.diffTwd : 0
   };
 }
 

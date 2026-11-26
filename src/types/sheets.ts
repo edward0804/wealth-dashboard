@@ -120,6 +120,8 @@ export interface MovingAverageResult {
   linB: number;
   realizedPnlNative: number;
   costSoldNative: number;
+  matchedSellQty: number;
+  unmatchedSellQty: number;
 }
 
 export interface BenchmarkTradeAnchor {
@@ -441,6 +443,8 @@ export interface RebalancePlan {
   catDelta: Record<RebalanceCategory, number>;
   categories: Record<RebalanceCategory, RebalanceCategorySummary>;
   orderRows: RebalanceOrderRow[];
+  warnings: string[];
+  unallocatedSellByCategory: Partial<Record<RebalanceCategory, number>>;
 }
 
 export interface LeveragePlan {
@@ -480,15 +484,17 @@ export interface ShadowBenchmarkResult {
   endVal: number;
   xirrPct: number | null;
   valAtIso: Map<string, number>;
+  unavailable: boolean;
 }
 
 export interface XirrBenchResult extends XirrBenchInfo {
   endVal: number;
   xirrPct: number | null;
-  simplePct: number;
-  diffTwd: number;
+  simplePct: number | null;
+  diffTwd: number | null;
   alphaPct: number | null;
   valAtIso: Map<string, number>;
+  unavailable: boolean;
 }
 
 export interface XirrCurvePoint {

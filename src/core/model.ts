@@ -21,12 +21,40 @@ import type {
   TwTradeStat,
   UsTradeStat
 } from "../types/sheets";
-import { parseDateLoose, toIsoDateStr } from "../utils/dates";
+import { parseDateLoose, toIsoDateStr, todayIsoStr } from "../utils/dates";
 import { parseNum } from "../utils/formatters";
 import { parseBenchmarkSeries } from "./benchmark";
 import { SUMMARY_TITLES } from "./constants";
 import { replayMovingAverageCost } from "./cost";
 import { adaptSheetsToCanonical, extractRowMeta } from "./schema";
+
+export interface SplitEvent {
+  ticker: string;
+  /**
+   * ISO YYYY-MM-DD cutoff date (first day after the last pre-split trading day / start of split suspension).
+   * Strictly earlier trades (dateIso < effectiveDate) occurred in pre-split units and are multiplied by ratio.
+   */
+  effectiveDate: string;
+  ratio: number;
+}
+
+export const SPLIT_EVENTS: readonly SplitEvent[] = [
+  // TPE:0050 1-to-4 split: last pre-split trade 2025-06-10, suspended 2025-06-11..06-17, resumed 2025-06-18
+  { ticker: "TPE:0050", effectiveDate: "2025-06-11", ratio: 4 },
+  // TPE:00685L 1-to-24 split: last pre-split trade 2026-06-30, suspended 2026-07-01..07-06, resumed 2026-07-07
+  { ticker: "TPE:00685L", effectiveDate: "2026-07-01", ratio: 24 }
+];
+
+export function getSplitMultiplier(sym: string, dateIso: string): number {
+  if (!sym || !dateIso) return 1;
+  let mult = 1;
+  for (const ev of SPLIT_EVENTS) {
+    if (ev.ticker === sym && dateIso < ev.effectiveDate) {
+      mult *= ev.ratio;
+    }
+  }
+  return mult;
+}
 
 function discoverLeveragedRows(canonical: CanonicalWorkbook): Set<number> {
   const valColL = (canonical.ovColLetters && canonical.ovColLetters.valueTwd) || "D";
@@ -75,10 +103,9 @@ function processTwTrades(twTrades: CanonicalTwTrade[]): TwTradeSummary {
   for (const t of twTrades) {
     const { sheetName, sheetRow, dateStr: dtStr, side, kind, sym, amt, rawPxStr, px, rawQty, note } = t;
     const dObj = parseDateLoose(dtStr);
+    const dateIso = toIsoDateStr(dObj);
 
-    let mult = 1;
-    if (sym === "TPE:0050" && px > 140) mult = 4;
-    if (sym === "TPE:00685L" && px > 50) mult = 24;
+    const mult = getSplitMultiplier(sym, dateIso);
     const adjQty = rawQty > 0 ? rawQty * mult : 0;
 
     if (sym) {
@@ -86,7 +113,7 @@ function processTwTrades(twTrades: CanonicalTwTrade[]): TwTradeSummary {
         sheetName: sheetName || "台股交易明細",
         sheetRow,
         date: dtStr,
-        dateIso: toIsoDateStr(dObj),
+        dateIso,
         dateSort: dObj?.getTime() || 0,
         market: "台股",
         side,
@@ -215,6 +242,7 @@ interface RsuSummary {
 }
 
 function buildRsuSummary(rsuVestsRaw: CanonicalRsuVest[], today: Date): RsuSummary {
+  const todayIso = todayIsoStr(today);
   let vestedRsu = 0;
   let unvestedRsu = 0;
   let nextVest: RsuNextVest | null = null;
@@ -226,21 +254,22 @@ function buildRsuSummary(rsuVestsRaw: CanonicalRsuVest[], today: Date): RsuSumma
     if (!r.dateStr || r.shares <= 0) continue;
     const dt = parseDateLoose(r.dateStr);
     if (!dt) continue;
+    const dateIso = toIsoDateStr(dt);
     const sh = r.shares;
     if (r.ticker) rsuTicker = r.ticker;
     else if (!rsuTicker) rsuTicker = "GOOG";
 
     rsuVests.push({
       dateStr: r.dateStr,
-      dateIso: toIsoDateStr(dt),
+      dateIso,
       dateSort: dt.getTime(),
       shares: sh,
       ticker: rsuTicker
     });
 
-    const yr = String(dt.getFullYear());
+    const yr = String(dt.getUTCFullYear());
     if (!rsuByYear[yr]) rsuByYear[yr] = { vested: 0, unvested: 0 };
-    if (dt <= today) {
+    if (dateIso <= todayIso) {
       vestedRsu += sh;
       rsuByYear[yr].vested += sh;
     } else {
@@ -258,6 +287,8 @@ function buildRsuSummary(rsuVestsRaw: CanonicalRsuVest[], today: Date): RsuSumma
 function buildRealizedRows(
   twStats: Record<string, TwTradeStat>,
   usStats: Record<string, UsTradeStat>,
+  twTradesBySym: Record<string, CostReplayTrade[]>,
+  usTradesBySym: Record<string, CostReplayTrade[]>,
   tickerMap: Record<string, HoldingItem>,
   usdTwd: number
 ): RealizedRow[] {
@@ -265,23 +296,55 @@ function buildRealizedRows(
 
   for (const [sym, st] of Object.entries(usStats)) {
     if (st.sellQty <= 0) continue;
-    const avgBuy = st.buyQty > 0 ? st.buyCostUsd / st.buyQty : 0;
+    const hItem = tickerMap[sym];
     const avgSell = st.sellProceedsUsd / st.sellQty;
-    const costSold = avgBuy * st.sellQty;
-    const pnlUsd = st.sellProceedsUsd - costSold;
-    const roi = costSold > 0 ? (pnlUsd / costSold) * 100 : null;
+    const rep =
+      hItem && hItem.exactRealizedReplay
+        ? hItem.exactRealizedReplay
+        : replayMovingAverageCost(usTradesBySym[sym] || [], 0, 0);
+
+    let avgBuy: number | null = null;
+    let pnlUsd: number | null = null;
+    let pnlTwd: number | null = null;
+    let roi: number | null = null;
+    let status = "期初持股平倉 (無期初買價紀錄)";
+
+    if (rep.costSoldNative > 0 && rep.matchedSellQty > 0) {
+      avgBuy = rep.costSoldNative / rep.matchedSellQty;
+      pnlUsd = rep.realizedPnlNative;
+      pnlTwd = pnlUsd * usdTwd;
+      roi = (pnlUsd / rep.costSoldNative) * 100;
+      if (hItem && hItem.exactRealizedReplay) {
+        status =
+          rep.unmatchedSellQty > 1e-6
+            ? "部分賣出缺期初持股 (已就匹配股數移動平均精算)"
+            : (hItem.initQtyResolved || 0) > 0
+              ? "部分調節 (依期初+明細移動平均精算)"
+              : Math.abs(rep.finalQty) < 1e-6
+                ? "已全數平倉 (移動平均精算)"
+                : "部分調節 (移動平均精算)";
+      } else if (rep.unmatchedSellQty > 1e-6 || (hItem && hItem.needsInitCost)) {
+        status = "暫以明細內買價移動平均估算 (填寫期初均價後即轉為精算)";
+      } else {
+        status =
+          !hItem || Math.abs(rep.finalQty) < 1e-6
+            ? "已全數平倉 (移動平均精算)"
+            : "部分調節 (移動平均精算)";
+      }
+    }
+
     realizedRows.push({
       sym,
       market: "美股 (USD)",
       buyQty: st.buyQty,
       sellQty: st.sellQty,
-      avgBuyStr: `USD $${avgBuy.toFixed(2)}`,
+      avgBuyStr: avgBuy !== null ? `USD $${avgBuy.toFixed(2)}` : "期初部位",
       avgSellStr: `USD $${avgSell.toFixed(2)}`,
       pnlUsd,
-      pnlTwd: pnlUsd * usdTwd,
-      proceedsTwd: null,
+      pnlTwd,
+      proceedsTwd: pnlUsd === null ? st.sellProceedsUsd * usdTwd : null,
       roiPct: roi,
-      status: Math.abs(st.buyQty - st.sellQty) < 1e-6 ? "已全數平倉" : "部分調節"
+      status
     });
   }
 
@@ -289,30 +352,43 @@ function buildRealizedRows(
     if (st.sellQty <= 0) continue;
     const hItem = tickerMap[sym];
     const avgSell = st.sellProceedsTwd / st.sellQty;
-    let avgBuy: number | null = st.buyQty > 0 ? st.buyCostTwd / st.buyQty : null;
+    const rep =
+      hItem && hItem.exactRealizedReplay
+        ? hItem.exactRealizedReplay
+        : replayMovingAverageCost(twTradesBySym[sym] || [], 0, 0);
+
+    let avgBuy: number | null = null;
     let roi: number | null = null;
     let pnlTwd: number | null = null;
-    let status = "部分換股調節";
-    if (hItem && hItem.exactRealizedReplay && hItem.exactRealizedReplay.costSoldNative > 0) {
-      avgBuy = hItem.exactRealizedReplay.costSoldNative / st.sellQty;
-      pnlTwd = hItem.exactRealizedReplay.realizedPnlNative;
-      roi = (pnlTwd / hItem.exactRealizedReplay.costSoldNative) * 100;
-      status = (hItem.initQtyResolved || 0) > 0 ? "部分調節 (依期初+明細移動平均精算)" : "已依明細移動平均精算";
-    } else if (avgBuy) {
-      pnlTwd = (avgSell - avgBuy) * st.sellQty;
-      roi = ((avgSell - avgBuy) / avgBuy) * 100;
-      if (st.buyQty < st.sellQty || (hItem && hItem.needsInitCost)) {
-        status = "暫以明細內買價估算 (填寫期初均價後即轉為精算)";
+    let status = "期初持股平倉 (無期初買價紀錄)";
+
+    if (rep.costSoldNative > 0 && rep.matchedSellQty > 0) {
+      avgBuy = rep.costSoldNative / rep.matchedSellQty;
+      pnlTwd = rep.realizedPnlNative;
+      roi = (pnlTwd / rep.costSoldNative) * 100;
+      if (hItem && hItem.exactRealizedReplay) {
+        status =
+          rep.unmatchedSellQty > 1e-6
+            ? "部分賣出缺期初持股 (已就匹配股數移動平均精算)"
+            : (hItem.initQtyResolved || 0) > 0
+              ? "部分調節 (依期初+明細移動平均精算)"
+              : "已依明細移動平均精算";
+      } else if (rep.unmatchedSellQty > 1e-6 || (hItem && hItem.needsInitCost)) {
+        status = "暫以明細內買價移動平均估算 (填寫期初均價後即轉為精算)";
+      } else {
+        status =
+          !hItem || Math.abs(rep.finalQty) < 1e-6
+            ? "已全數平倉 (移動平均精算)"
+            : "已依明細移動平均精算";
       }
-    } else {
-      status = "期初持股平倉 (無期初買價紀錄)";
     }
+
     realizedRows.push({
       sym,
       market: "台股 (TWD)",
       buyQty: st.buyQty,
       sellQty: st.sellQty,
-      avgBuyStr: avgBuy ? `NT$${avgBuy.toFixed(2)}` : "期初部位",
+      avgBuyStr: avgBuy !== null ? `NT$${avgBuy.toFixed(2)}` : "期初部位",
       avgSellStr: `NT$${avgSell.toFixed(2)}`,
       pnlUsd: null,
       pnlTwd,
@@ -532,7 +608,10 @@ export function computeModel(
           if (ticker === rsuTicker) {
             costNote = "公司 RSU 獎勵股（零現金成本 · 可選填賦予價）";
           } else if (loggedBuyAvg !== null) {
-            costNote = `尚有 ${initQtyResolved.toLocaleString()} 股期初部位未填均價（明細內買均 NT$${loggedBuyAvg.toFixed(2)}）`;
+            const loggedAvgFmt = isUsdPrice
+              ? `USD $${loggedBuyAvg.toFixed(2)}`
+              : `NT$${loggedBuyAvg.toFixed(2)}`;
+            costNote = `尚有 ${initQtyResolved.toLocaleString()} 股期初部位未填均價（明細內買均 ${loggedAvgFmt}）`;
           } else {
             costNote = `期初既有 ${initQtyResolved.toLocaleString()} 股尚未填寫買入均價`;
           }
@@ -633,7 +712,7 @@ export function computeModel(
     ])
   );
 
-  const realizedRows = buildRealizedRows(twStats, usStats, tickerMap, usdTwd);
+  const realizedRows = buildRealizedRows(twStats, usStats, twTradesBySym, usTradesBySym, tickerMap, usdTwd);
   const { history, skippedNaCount } = buildHistoryPoints(canonical);
   const { netSalary, allocations } = buildCashflowAllocations(canonical);
   const benchHelper = parseBenchmarkSeries(canonical.benchRows, usdTwd, allTradeLogs, tickerMap);

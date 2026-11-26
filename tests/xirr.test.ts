@@ -30,4 +30,27 @@ describe("solveXirrPct", () => {
       ])
     ).toBeNull();
   });
+
+  it("solves multi-sign-change non-monotonic cashflows via multi-bracket scanning", () => {
+    // -1000 at t=0, +2300 at t=1yr, -1320 at t=2yr has exact roots at r=10% and r=20%
+    // Endpoints (-0.95 and +15.0) both yield negative NPV, which previously broke single-bracket bisection
+    const xirr = solveXirrPct([
+      { iso: "2024-01-01", amount: -1000 },
+      { iso: "2025-01-01", amount: 2300 },
+      { iso: "2026-01-01", amount: -1320 }
+    ]);
+    expect(xirr).not.toBeNull();
+    // Should prefer root closest to 0% (~10%)
+    expect(xirr as number).toBeCloseTo(10, 0);
+  });
+
+  it("solves long-horizon cashflows without overflow at extreme negative rates", () => {
+    // 40-year investment doubling every ~10 years (~7.18% annualized)
+    const xirr = solveXirrPct([
+      { iso: "1986-01-01", amount: -1000 },
+      { iso: "2026-01-01", amount: 16000 }
+    ]);
+    expect(xirr).not.toBeNull();
+    expect(xirr as number).toBeCloseTo(7.177, 1);
+  });
 });

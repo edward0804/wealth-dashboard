@@ -16,4 +16,25 @@ describe("parseBenchmarkSeries", () => {
     expect(bench.getTwdPrice("VT", "2026-01-15")).toBeCloseTo(110 * 32.0, 6);
     expect(bench.getTwdPrice("VT", "2026-02-10")).toBeCloseTo(120 * 33.0, 6);
   });
+
+  it("populates all fallback trade anchors when cache is empty and deduplicates same-day entries", () => {
+    const emptyBenchRows = [
+      ["TPE:0050", "Close", "VT", "Close", "VOO", "Close", "QQQ", "Close", "USDTWD", "Close"],
+      ["", "", "", "", "", "", "", "", "", ""]
+    ];
+    const tradeAnchors = [
+      { dateIso: "2026-03-01", pxNum: 60, sym: "TPE:0050", splitMult: 1 },
+      { dateIso: "2026-01-01", pxNum: 50, sym: "TPE:0050", splitMult: 1 },
+      { dateIso: "2026-02-01", pxNum: 55, sym: "TPE:0050", splitMult: 1 },
+      // Same-day duplicate on 2026-02-01 (later entry overrides)
+      { dateIso: "2026-02-01", pxNum: 56, sym: "TPE:0050", splitMult: 1 }
+    ];
+
+    const bench = parseBenchmarkSeries(emptyBenchRows, 32.0, tradeAnchors, {});
+    expect(bench.getTwdPrice("TPE:0050", "2026-01-15")).toBe(50);
+    expect(bench.getTwdPrice("TPE:0050", "2026-02-15")).toBe(56);
+    expect(bench.getTwdPrice("TPE:0050", "2026-03-15")).toBe(60);
+    // Symbol with zero data returns null cleanly
+    expect(bench.getTwdPrice("VOO", "2026-02-15")).toBeNull();
+  });
 });

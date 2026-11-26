@@ -1,6 +1,7 @@
 import type {
   BenchmarkLookup,
   DashboardModel,
+  HistoryPoint,
   ShadowBenchmarkResult,
   XirrBenchInfo,
   XirrBenchKey,
@@ -11,7 +12,8 @@ import type {
   XirrFlowEvent,
   XirrTickerRow
 } from "../types/sheets";
-import { parseDateLoose, todayIsoStr } from "../utils/dates";
+import { parseDateLoose, toIsoDateStr, todayIsoStr } from "../utils/dates";
+import { compareTradesChronologically } from "./cost";
 import { solveXirrPct } from "./xirr";
 
 export const XIRR_BENCH_LIST: readonly XirrBenchInfo[] = [
@@ -23,7 +25,33 @@ export const XIRR_BENCH_LIST: readonly XirrBenchInfo[] = [
 ];
 
 /**
+ * Sorts history points chronologically ascending by dateIso and slices by calendar days
+ * (dateIso >= lastDate - nDays) instead of row count.
+ */
+export function filterHistoryByDays(
+  history: HistoryPoint[] | null | undefined,
+  nDays: number
+): HistoryPoint[] {
+  const sorted = (history || [])
+    .filter((p) => Boolean(p && p.dateIso))
+    .slice()
+    .sort((a, b) => (a.dateIso < b.dateIso ? -1 : a.dateIso > b.dateIso ? 1 : 0));
+
+  if (sorted.length <= 1 || !Number.isFinite(nDays) || nDays >= 9999) {
+    return sorted;
+  }
+
+  const lastDate = parseDateLoose(sorted[sorted.length - 1].dateIso);
+  if (!lastDate) return sorted;
+  const cutoffIso = toIsoDateStr(new Date(lastDate.getTime() - nDays * 86400000));
+  const filtered = sorted.filter((p) => p.dateIso >= cutoffIso);
+  return filtered.length > 0 ? filtered : sorted.slice(-1);
+}
+
+/**
  * Simulates investing identical cashflows into a benchmark index or 50/50 blend.
+ * Never fabricates fallback prices (returns unavailable: true if quotes are missing)
+ * and clamps withdrawals so shadow holdings never go negative.
  */
 export function simulateShadowBenchmark(
   events: XirrFlowEvent[],
@@ -40,46 +68,66 @@ export function simulateShadowBenchmark(
   const allIsoSet = new Set([...evByDay.keys(), ...evalDatesIso, endIso]);
   const timeline = Array.from(allIsoSet).filter((d) => d && d <= endIso).sort();
 
+  if (timeline.length === 0) {
+    return { endVal: 0, xirrPct: null, valAtIso: new Map(), unavailable: true };
+  }
+
   let shSingle = 0;
   let sh50 = 0;
   let shVT = 0;
   const valAtIso = new Map<string, number>();
+  const benchCfs: XirrCashflow[] = [];
 
   for (const dIso of timeline) {
     const flow = evByDay.get(dIso) || 0;
     if (benchKey === "BLEND_50_50") {
-      const px50 = bh.getTwdPrice("TPE:0050", dIso) || 100;
-      const pxVT = bh.getTwdPrice("VT", dIso) || 4000;
+      const px50 = bh.getTwdPrice("TPE:0050", dIso);
+      const pxVT = bh.getTwdPrice("VT", dIso);
+      if (!px50 || px50 <= 0 || !pxVT || pxVT <= 0) {
+        return { endVal: 0, xirrPct: null, valAtIso: new Map(), unavailable: true };
+      }
       if (flow > 0) {
         sh50 += (0.5 * flow) / px50;
         shVT += (0.5 * flow) / pxVT;
+        benchCfs.push({ iso: dIso, amount: -flow });
       } else if (flow < 0) {
         const wAmt = -flow;
         const v50 = sh50 * px50;
         const vVT = shVT * pxVT;
         const vTot = v50 + vVT;
         if (vTot > 1e-3) {
-          sh50 -= (wAmt * (v50 / vTot)) / px50;
-          shVT -= (wAmt * (vVT / vTot)) / pxVT;
-        } else {
-          sh50 -= (0.5 * wAmt) / px50;
-          shVT -= (0.5 * wAmt) / pxVT;
+          const actualW = Math.min(wAmt, vTot);
+          sh50 = Math.max(0, sh50 - (actualW * (v50 / vTot)) / px50);
+          shVT = Math.max(0, shVT - (actualW * (vVT / vTot)) / pxVT);
+          benchCfs.push({ iso: dIso, amount: actualW });
         }
       }
       valAtIso.set(dIso, sh50 * px50 + shVT * pxVT);
     } else {
-      const px = bh.getTwdPrice(benchKey, dIso) || 100;
-      if (flow !== 0) shSingle += flow / px;
+      const px = bh.getTwdPrice(benchKey, dIso);
+      if (!px || px <= 0) {
+        return { endVal: 0, xirrPct: null, valAtIso: new Map(), unavailable: true };
+      }
+      if (flow > 0) {
+        shSingle += flow / px;
+        benchCfs.push({ iso: dIso, amount: -flow });
+      } else if (flow < 0) {
+        const vTot = shSingle * px;
+        if (vTot > 1e-3) {
+          const actualW = Math.min(-flow, vTot);
+          shSingle = Math.max(0, shSingle - actualW / px);
+          benchCfs.push({ iso: dIso, amount: actualW });
+        }
+      }
       valAtIso.set(dIso, shSingle * px);
     }
   }
 
   const endVal = valAtIso.get(endIso) || 0;
-  const benchCfs: XirrCashflow[] = events.map((e) => ({ iso: e.iso, amount: -e.investTwd }));
   benchCfs.push({ iso: endIso, amount: endVal });
   const xirrPct = solveXirrPct(benchCfs);
 
-  return { endVal, xirrPct, valAtIso };
+  return { endVal, xirrPct, valAtIso, unavailable: false };
 }
 
 /**
@@ -111,7 +159,7 @@ export function computeXirrComparison(
       HIST_30: 30
     };
     const nDays = dayMap[effectiveScope] || 99999;
-    const pts = nDays >= 99999 ? m.history : m.history.slice(-Math.min(m.history.length, nDays));
+    const pts = filterHistoryByDays(m.history, nDays);
     const first = pts[0];
     const last = pts[pts.length - 1];
     startIso = first.dateIso;
@@ -147,7 +195,7 @@ export function computeXirrComparison(
     const asc = m.allTradeLogs
       .filter((l) => !l.isPendingQty && l.dateIso && l.adjQty > 0)
       .slice()
-      .sort((a, b) => a.dateSort - b.dateSort || (a.side === "買入" ? -1 : 1) || a.sheetRow - b.sheetRow);
+      .sort(compareTradesChronologically);
 
     const loggedQty: Record<string, number> = {};
     const snapDates = new Set<string>();
@@ -233,17 +281,31 @@ export function computeXirrComparison(
   const benchResults: Record<string, XirrBenchResult> = {};
   for (const b of XIRR_BENCH_LIST) {
     const sim = simulateShadowBenchmark(events, evalDates, endIso, b.key, bh);
-    const bProfit = sim.endVal - netInvestedTwd;
-    const bSimplePct = netInvestedTwd > 0 ? (bProfit / netInvestedTwd) * 100 : 0;
-    benchResults[b.key] = {
-      ...b,
-      endVal: sim.endVal,
-      xirrPct: sim.xirrPct,
-      simplePct: bSimplePct,
-      diffTwd: portEndVal - sim.endVal,
-      alphaPct: portXirrPct !== null && sim.xirrPct !== null ? portXirrPct - sim.xirrPct : null,
-      valAtIso: sim.valAtIso
-    };
+    if (sim.unavailable) {
+      benchResults[b.key] = {
+        ...b,
+        endVal: 0,
+        xirrPct: null,
+        simplePct: null,
+        diffTwd: null,
+        alphaPct: null,
+        valAtIso: sim.valAtIso,
+        unavailable: true
+      };
+    } else {
+      const bProfit = sim.endVal - netInvestedTwd;
+      const bSimplePct = netInvestedTwd > 0 ? (bProfit / netInvestedTwd) * 100 : 0;
+      benchResults[b.key] = {
+        ...b,
+        endVal: sim.endVal,
+        xirrPct: sim.xirrPct,
+        simplePct: bSimplePct,
+        diffTwd: portEndVal - sim.endVal,
+        alphaPct: portXirrPct !== null && sim.xirrPct !== null ? portXirrPct - sim.xirrPct : null,
+        valAtIso: sim.valAtIso,
+        unavailable: false
+      };
+    }
   }
 
   return {
@@ -277,7 +339,7 @@ export function computePerTickerXirr(
   const asc = m.allTradeLogs
     .filter((l) => !l.isPendingQty && l.dateIso && l.adjQty > 0)
     .slice()
-    .sort((a, b) => a.dateSort - b.dateSort || (a.side === "買入" ? -1 : 1) || a.sheetRow - b.sheetRow);
+    .sort(compareTradesChronologically);
 
   for (const l of asc) {
     if (!bySym.has(l.sym)) {

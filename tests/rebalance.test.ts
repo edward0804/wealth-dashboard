@@ -75,5 +75,74 @@ describe("rebalance engine", () => {
     const decreased = computeLeveragePlan(model, 0.5, "2026-06-15");
     expect(decreased.isIncrease).toBe(false);
     expect(decreased.minStockLev).toBeCloseTo((model.twTotal + model.usTotal) / model.totalAssets, 5);
+
+    // Target leverage 0 (all-cash target) must NOT be treated as falsy and overwritten!
+    const zeroLev = computeLeveragePlan(model, 0, "2026-06-15");
+    expect(zeroLev.targetLev).toBe(0);
+    expect(zeroLev.targetExposureTwd).toBe(0);
+    expect(zeroLev.deltaExposureTwd).toBeCloseTo(-model.totalExposure, 2);
+  });
+
+  it("caps rebalance sell orders at holding market value and warns when RSU locks prevent full sell", () => {
+    const rsuHeavyModel = {
+      ...model,
+      totalAssets: 1_000_000,
+      twTotal: 100_000,
+      usTotal: 800_000,
+      cashTotal: 100_000,
+      holdings: [
+        {
+          ...model.holdings[0],
+          name: "台幣活存",
+          ticker: null,
+          category: "現金" as const,
+          isRsu: false,
+          valueTwd: 100_000
+        },
+        {
+          ...model.holdings.find((h) => h.category === "台股")!,
+          name: "0050",
+          ticker: "TPE:0050",
+          category: "台股" as const,
+          isRsu: false,
+          valueTwd: 100_000
+        },
+        {
+          ...model.holdings.find((h) => h.ticker === "VT")!,
+          name: "VT",
+          ticker: "VT",
+          category: "美股" as const,
+          isRsu: false,
+          valueTwd: 200_000
+        },
+        {
+          ...model.holdings.find((h) => h.isRsu)!,
+          name: "ACME RSU",
+          ticker: "ACME",
+          category: "美股" as const,
+          isRsu: true,
+          valueTwd: 600_000
+        }
+      ]
+    };
+
+    // Target US 20% (=200k) requires selling 600k of US, but non-RSU VT only has 200k
+    const plan = computeRebalancePlan(
+      rsuHeavyModel,
+      { twPct: 60, usPct: 20, cashPct: 20, targetLev: 1.0, mode: "rebalance", newCashTwd: 0 },
+      "2026-06-15"
+    );
+
+    const vtOrder = plan.orderRows.find((r) => r.ticker === "VT");
+    expect(vtOrder).toBeDefined();
+    expect(vtOrder!.deltaTwd).toBeCloseTo(-200_000, 2);
+    expect(vtOrder!.afterValTwd).toBe(0);
+    // No order row may ever recommend selling more than its current value
+    for (const row of plan.orderRows) {
+      expect(row.deltaTwd).toBeGreaterThanOrEqual(-row.curValTwd - 1e-6);
+    }
+    expect(plan.unallocatedSellByCategory["美股"]).toBeCloseTo(400_000, 2);
+    expect(plan.warnings.length).toBeGreaterThan(0);
+    expect(plan.warnings[0]).toContain("RSU");
   });
 });

@@ -10,7 +10,8 @@ import {
 import {
   XIRR_BENCH_LIST,
   computePerTickerXirr,
-  computeXirrComparison
+  computeXirrComparison,
+  filterHistoryByDays
 } from "../core/xirr-analysis";
 import {
   applyDemoMutation,
@@ -460,7 +461,7 @@ function renderHistoryChart(m) {
   const allPts = m.history;
   if (!allPts.length) return;
 
-  const pts = state.histDays >= 9999 ? allPts : allPts.slice(-state.histDays);
+  const pts = filterHistoryByDays(allPts, state.histDays);
   document.getElementById("histSubTitle").textContent =
     `顯示 ${pts[0].date} 至 ${pts[pts.length - 1].date}（共 ${pts.length} 筆有效日紀錄，已自動略過 ${m.skippedNaCount} 筆 #N/A）`;
 
@@ -853,14 +854,21 @@ function applyTradeRangePreset(preset, m = state.computed) {
   if (preset === "CUSTOM") return;
 
   const now = new Date();
-  const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  let startObj = new Date(todayEnd);
-  let endObj = new Date(todayEnd);
+  const todayEnd = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));
+  const shiftUtcMonths = (baseUtc, deltaMonths) => {
+    const y = baseUtc.getUTCFullYear();
+    const m0 = baseUtc.getUTCMonth() + deltaMonths;
+    const d = baseUtc.getUTCDate();
+    const lastDayOfTargetMonth = new Date(Date.UTC(y, m0 + 1, 0)).getUTCDate();
+    return new Date(Date.UTC(y, m0, Math.min(d, lastDayOfTargetMonth)));
+  };
+  let startObj = new Date(todayEnd.getTime());
+  let endObj = new Date(todayEnd.getTime());
 
-  if (preset === "1M") startObj = new Date(todayEnd.getFullYear(), todayEnd.getMonth() - 1, todayEnd.getDate());
-  else if (preset === "3M") startObj = new Date(todayEnd.getFullYear(), todayEnd.getMonth() - 3, todayEnd.getDate());
-  else if (preset === "6M") startObj = new Date(todayEnd.getFullYear(), todayEnd.getMonth() - 6, todayEnd.getDate());
-  else if (preset === "1Y") startObj = new Date(todayEnd.getFullYear() - 1, todayEnd.getMonth(), todayEnd.getDate());
+  if (preset === "1M") startObj = shiftUtcMonths(todayEnd, -1);
+  else if (preset === "3M") startObj = shiftUtcMonths(todayEnd, -3);
+  else if (preset === "6M") startObj = shiftUtcMonths(todayEnd, -6);
+  else if (preset === "1Y") startObj = shiftUtcMonths(todayEnd, -12);
   else if (preset === "ALL" && m && m.allTradeLogs.length > 0) {
     const validDates = m.allTradeLogs.map(l => l.dateSort).filter(t => t > 0);
     if (validDates.length > 0) {
@@ -1195,9 +1203,17 @@ function renderRebalancePage(m) {
   updateCatCard("美股", "rebUsDriftBadge", "rebUsSummary");
   updateCatCard("現金", "rebCashDriftBadge", "rebCashSummary");
 
-  document.getElementById("rebOrderSubTitle").textContent = rt.mode === "inflow"
+  const baseSubTitle = rt.mode === "inflow"
     ? `新資金買入模式：將 ${fmtTwd(inflowAmt)} 優先分配給低配資產（零賣出・免交易稅），並依該類別既有非 RSU 持股權重拆單`
     : `完整再平衡模式：以總資產 ${fmtTwd(m.totalAssets)} 為基準「高賣低買」精準回歸目標佔比（自動排除公司 RSU 股）`;
+  const orderSubEl = document.getElementById("rebOrderSubTitle");
+  if (plan.warnings && plan.warnings.length > 0) {
+    orderSubEl.innerHTML =
+      `${escapeHtml(baseSubTitle)}` +
+      plan.warnings.map(w => `<div style="margin-top:6px;color:var(--warn);font-weight:700;">⚠️ ${escapeHtml(w)}</div>`).join("");
+  } else {
+    orderSubEl.textContent = baseSubTitle;
+  }
 
   const tbody = document.getElementById("rebOrdersTbody");
   tbody.innerHTML = orderRows.map((row, idx) => {
@@ -1430,11 +1446,12 @@ function renderXirrChart(res, activeBench) {
   const canvas = document.getElementById("xirrCanvas");
   const box = document.getElementById("xirrChartBox");
   const tooltip = document.getElementById("xirrTooltip");
+  const benchAvailable = Boolean(activeBench && !activeBench.unavailable);
   const pts = res.curveBase.map(c => ({
     label: c.label,
     iso: c.iso,
     portVal: c.portVal,
-    benchVal: activeBench.valAtIso.get(c.iso) ?? c.portVal
+    benchVal: benchAvailable ? (activeBench.valAtIso.get(c.iso) ?? null) : null
   }));
   if (pts.length < 2) return;
 
@@ -1452,7 +1469,7 @@ function renderXirrChart(res, activeBench) {
   const pad = { top: 18, right: 18, bottom: 28, left: 66 };
   const cw = W - pad.left - pad.right, ch = H - pad.top - pad.bottom;
 
-  const allVals = pts.flatMap(p => [p.portVal, p.benchVal]);
+  const allVals = pts.flatMap(p => (p.benchVal !== null ? [p.portVal, p.benchVal] : [p.portVal]));
   const minVal = Math.min(...allVals) * 0.94;
   const maxVal = Math.max(...allVals, minVal + 1000) * 1.04;
   const baseVal = pts[0].portVal || 1;
@@ -1497,18 +1514,22 @@ function renderXirrChart(res, activeBench) {
       ctx.fillText(pts[idx].iso.slice(5), xOf(idx), H - 6);
     }
 
-    // Shadow Benchmark dashed line
-    ctx.save();
-    ctx.setLineDash([6, 4]);
-    ctx.beginPath();
-    pts.forEach((p, i) => {
-      const x = xOf(i), y = yOf(p.benchVal);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.strokeStyle = colBench;
-    ctx.lineWidth = 2.0;
-    ctx.stroke();
-    ctx.restore();
+    // Shadow Benchmark dashed line (only when real benchmark quotes are available)
+    if (benchAvailable) {
+      ctx.save();
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      let started = false;
+      pts.forEach((p, i) => {
+        if (p.benchVal === null) return;
+        const x = xOf(i), y = yOf(p.benchVal);
+        if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = colBench;
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // User Portfolio solid line + gradient
     ctx.beginPath();
@@ -1539,7 +1560,10 @@ function renderXirrChart(res, activeBench) {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      [[pts[hoverIdx].portVal, colPort], [pts[hoverIdx].benchVal, colBench]].forEach(([v, col]) => {
+      const dotSeries = pts[hoverIdx].benchVal !== null
+        ? [[pts[hoverIdx].portVal, colPort], [pts[hoverIdx].benchVal, colBench]]
+        : [[pts[hoverIdx].portVal, colPort]];
+      dotSeries.forEach(([v, col]) => {
         ctx.beginPath();
         ctx.arc(hx, yOf(v), 4.5, 0, Math.PI * 2);
         ctx.fillStyle = col;
@@ -1553,13 +1577,14 @@ function renderXirrChart(res, activeBench) {
   canvas.onmousemove = (e) => {
     const r = canvas.getBoundingClientRect();
     const mx = e.clientX - r.left;
-    const ratio = Math.max(0, Math.min(1, (mx - pad.left) / cw));
+    const ratio = cw > 0 ? Math.max(0, Math.min(1, (mx - pad.left) / cw)) : 0;
     const idx = Math.round(ratio * (pts.length - 1));
     const p = pts[idx];
     if (!p) return;
     draw(idx);
 
-    const diff = p.portVal - p.benchVal;
+    const hasBenchVal = p.benchVal !== null;
+    const diff = hasBenchVal ? p.portVal - p.benchVal : null;
     tooltip.style.display = "block";
     const leftPos = mx + 16 + 225 > W ? mx - 235 : mx + 16;
     tooltip.style.left = Math.max(8, leftPos) + "px";
@@ -1567,10 +1592,8 @@ function renderXirrChart(res, activeBench) {
     tooltip.innerHTML = `
       <div style="font-weight:700;margin-bottom:5px;">${escapeHtml(p.iso)}</div>
       <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:${colPort}">● 你的組合市值</span><b>${fmtTwd(p.portVal)}</b></div>
-      <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:${colBench}">● ${escapeHtml(activeBench.short)}</span><span>${fmtTwd(p.benchVal)}</span></div>
-      <div style="margin-top:5px;padding-top:4px;border-top:1px solid var(--border);font-size:12px;font-weight:700;color:${diff >= 0 ? "var(--pos)" : "var(--neg)"};">
-        累積超額差額：${fmtTwd(diff, true)}
-      </div>
+      <div style="display:flex;justify-content:space-between;gap:12px;"><span style="color:${colBench}">● ${escapeHtml(activeBench.short)}</span><span>${hasBenchVal ? fmtTwd(p.benchVal) : "基準報價資料不足"}</span></div>
+      ${hasBenchVal ? `<div style="margin-top:5px;padding-top:4px;border-top:1px solid var(--border);font-size:12px;font-weight:700;color:${diff >= 0 ? "var(--pos)" : "var(--neg)"};">累積超額差額：${fmtTwd(diff, true)}</div>` : ""}
     `;
   };
   canvas.onmouseleave = () => { tooltip.style.display = "none"; draw(null); };
@@ -1601,27 +1624,44 @@ function renderXirrPage(m) {
   // KPI 2: Benchmark XIRR
   document.getElementById("xirrBenchCardLabel").textContent = `同現金流買 ${bActive.short}`;
   const bValEl = document.getElementById("xirrBenchVal");
-  bValEl.textContent = bActive.xirrPct !== null ? fmtPct(bActive.xirrPct, true) : "—";
-  bValEl.style.color = (bActive.xirrPct ?? 0) >= 0 ? "var(--accent)" : "var(--neg)";
   const bBadge = document.getElementById("xirrBenchSimpleBadge");
-  bBadge.textContent = `區間 ${fmtPct(bActive.simplePct, true)}`;
-  document.getElementById("xirrBenchFoot").textContent =
-    `模擬期末市值 ${fmtTwd(bActive.endVal)}（含歷史匯率換算）`;
-
-  // KPI 3: Alpha
   const alphaBadge = document.getElementById("xirrAlphaBadge");
-  if (bActive.alphaPct !== null) {
-    alphaBadge.textContent = `年化 ${bActive.alphaPct >= 0 ? "+" : ""}${bActive.alphaPct.toFixed(2)}%`;
-    alphaBadge.className = `badge ${bActive.alphaPct >= 0 ? "badge-pos" : "badge-neg"}`;
-  } else {
-    alphaBadge.textContent = "—";
-  }
   const diffEl = document.getElementById("xirrAlphaDiffTwd");
-  diffEl.textContent = fmtTwd(bActive.diffTwd, true);
-  diffEl.style.color = bActive.diffTwd >= 0 ? "var(--pos)" : "var(--neg)";
-  document.getElementById("xirrAlphaFoot").textContent = bActive.diffTwd >= 0
-    ? `比無腦買入 ${bActive.short} 多賺 ${fmtTwd(bActive.diffTwd)}`
-    : `較同現金流買入 ${bActive.short} 少賺 ${fmtTwd(Math.abs(bActive.diffTwd))}`;
+
+  if (bActive.unavailable) {
+    bValEl.textContent = "資料不足";
+    bValEl.style.color = "var(--text-muted)";
+    bBadge.textContent = "基準報價載入中／資料不足";
+    document.getElementById("xirrBenchFoot").textContent =
+      "缺少此區間歷史基準報價（等待《_大盤基準快取》更新）";
+    alphaBadge.textContent = "—";
+    alphaBadge.className = "badge badge-info";
+    diffEl.textContent = "—";
+    diffEl.style.color = "var(--text-muted)";
+    document.getElementById("xirrAlphaFoot").textContent =
+      `基準 ${bActive.short} 報價資料不足，暫不顯示超額報酬`;
+  } else {
+    bValEl.textContent = bActive.xirrPct !== null ? fmtPct(bActive.xirrPct, true) : "—";
+    bValEl.style.color = (bActive.xirrPct ?? 0) >= 0 ? "var(--accent)" : "var(--neg)";
+    bBadge.textContent = `區間 ${fmtPct(bActive.simplePct, true)}`;
+    document.getElementById("xirrBenchFoot").textContent =
+      `模擬期末市值 ${fmtTwd(bActive.endVal)}（含歷史匯率換算）`;
+
+    // KPI 3: Alpha
+    if (bActive.alphaPct !== null) {
+      alphaBadge.textContent = `年化 ${bActive.alphaPct >= 0 ? "+" : ""}${bActive.alphaPct.toFixed(2)}%`;
+      alphaBadge.className = `badge ${bActive.alphaPct >= 0 ? "badge-pos" : "badge-neg"}`;
+    } else {
+      alphaBadge.textContent = "—";
+      alphaBadge.className = "badge badge-info";
+    }
+    const diffVal = bActive.diffTwd ?? 0;
+    diffEl.textContent = fmtTwd(diffVal, true);
+    diffEl.style.color = diffVal >= 0 ? "var(--pos)" : "var(--neg)";
+    document.getElementById("xirrAlphaFoot").textContent = diffVal >= 0
+      ? `比無腦買入 ${bActive.short} 多賺 ${fmtTwd(diffVal)}`
+      : `較同現金流買入 ${bActive.short} 少賺 ${fmtTwd(Math.abs(diffVal))}`;
+  }
 
   // KPI 4: Net Invested vs Net Profit
   document.getElementById("xirrCashflowCountBadge").textContent = `含期初＋${res.externalFlowCount} 筆資金流`;
@@ -1648,14 +1688,25 @@ function renderXirrPage(m) {
   benchTbody.innerHTML = userRowHtml + XIRR_BENCH_LIST.map(item => {
     const br = res.benchResults[item.key];
     const isSel = item.key === state.xirrBench;
-    const win = br.diffTwd >= 0;
+    if (br.unavailable) {
+      return `
+        <tr class="xirr-bench-row" data-bkey="${escapeHtml(item.key)}" style="cursor:pointer;${isSel ? "font-weight:700;" : ""}">
+          <td>${isSel ? "👉 " : ""}${escapeHtml(item.label)}</td>
+          <td class="num" style="white-space:nowrap;color:var(--text-muted);">資料不足</td>
+          <td class="num" style="white-space:nowrap;color:var(--text-muted);">—</td>
+          <td class="num" style="white-space:nowrap;color:var(--text-muted);">基準報價載入中</td>
+        </tr>
+      `;
+    }
+    const diffVal = br.diffTwd ?? 0;
+    const win = diffVal >= 0;
     return `
       <tr class="xirr-bench-row" data-bkey="${escapeHtml(item.key)}" style="cursor:pointer;${isSel ? "font-weight:700;" : ""}">
         <td>${isSel ? "👉 " : ""}${escapeHtml(item.label)}</td>
         <td class="num" style="white-space:nowrap;">${fmtTwd(br.endVal)}</td>
         <td class="num" style="white-space:nowrap;">${br.xirrPct !== null ? fmtPct(br.xirrPct, true) : "—"}</td>
         <td class="num" style="white-space:nowrap;font-weight:700;color:${win ? "var(--pos)" : "var(--neg)"};">
-          <div>${win ? "領先 " : "落後 "}${fmtTwd(Math.abs(br.diffTwd))}</div>
+          <div>${win ? "領先 " : "落後 "}${fmtTwd(Math.abs(diffVal))}</div>
           ${br.alphaPct !== null ? `<div style="font-size:11px;">(${br.alphaPct >= 0 ? "+" : ""}${br.alphaPct.toFixed(2)}% 年化)</div>` : ""}
         </td>
       </tr>
@@ -3045,7 +3096,13 @@ document.getElementById("rebNormalizeBtn").addEventListener("click", () => {
   } else {
     rt.twPct = Number(((rt.twPct / s) * 100).toFixed(1));
     rt.usPct = Number(((rt.usPct / s) * 100).toFixed(1));
-    rt.cashPct = Number((100 - rt.twPct - rt.usPct).toFixed(1));
+    let rem = Number((100 - rt.twPct - rt.usPct).toFixed(1));
+    if (rem < 0) {
+      if (rt.twPct >= rt.usPct) rt.twPct = Number((rt.twPct + rem).toFixed(1));
+      else rt.usPct = Number((rt.usPct + rem).toFixed(1));
+      rem = 0;
+    }
+    rt.cashPct = rem;
   }
   persistRebTargetsLocal();
   if (state.computed) renderRebalancePage(state.computed);

@@ -1218,7 +1218,29 @@ function parseNum_(s) {
   return isNaN(v) ? 0 : v;
 }
 
+function normalizeSideLabel_(raw) {
+  const s = String(raw === null || raw === undefined ? "" : raw).trim();
+  const u = s.toUpperCase();
+  if (s === "買入" || s === "買進" || u === "BUY") return "買入";
+  if (s === "賣出" || u === "SELL") return "賣出";
+  return s;
+}
+
+function normDateIso_(dateStr) {
+  if (!dateStr) return "";
+  const cleaned = String(dateStr).trim().split(/[T\s]/)[0];
+  const parts = cleaned.replace(/-/g, "/").split("/");
+  if (parts.length < 3) return "";
+  const y = Number(parts[0]);
+  const m = Number(parts[1]);
+  const d = Number(parts[2]);
+  if (!isFinite(y) || !isFinite(m) || !isFinite(d) || m < 1 || m > 12 || d < 1 || d > 31) return "";
+  return y + "-" + (m < 10 ? "0" + m : String(m)) + "-" + (d < 10 ? "0" + d : String(d));
+}
+
 function normYm_(dateStr) {
+  const iso = normDateIso_(dateStr);
+  if (iso) return iso.slice(0, 7);
   if (!dateStr) return "";
   const parts = String(dateStr).trim().replace(/-/g, "/").split("/");
   if (parts.length < 2) return "";
@@ -1252,7 +1274,7 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
     else if (k === "資產槓桿比") levRatio = parseNum_(r[ovMap.qty]) || 1.0;
   });
 
-  // Historical Net Worth in targetYm
+  // Historical Net Worth in targetYm (sorted chronologically ascending)
   const histSh = resolveSheetByRole_(ss, "history");
   const histAll = histSh ? histSh.getDataRange().getDisplayValues() : [];
   const histMap = resolveHeaderMap_(histAll[0] || [], HISTORY_HEADER_SPECS_);
@@ -1262,7 +1284,20 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
     const dt = r[histMap.date];
     if (!dt || r[histMap.tw] === "#N/A" || r[histMap.us] === "#N/A" || r[histMap.total] === "#N/A") return;
     const tot = parseNum_(r[histMap.total]);
-    if (tot > 0) validHist.push({ date: String(dt).trim(), ym: normYm_(dt), tot: tot });
+    const dateIso = normDateIso_(dt);
+    if (tot > 0 && dateIso) {
+      validHist.push({
+        date: String(dt).trim(),
+        dateIso: dateIso,
+        ym: dateIso.slice(0, 7),
+        tw: parseNum_(r[histMap.tw]),
+        us: parseNum_(r[histMap.us]),
+        tot: tot
+      });
+    }
+  });
+  validHist.sort(function (a, b) {
+    return a.dateIso < b.dateIso ? -1 : (a.dateIso > b.dateIso ? 1 : 0);
   });
 
   const monthPts = validHist.filter(function (p) { return p.ym === targetYm; });
@@ -1270,10 +1305,16 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
   for (let i = 0; i < validHist.length; i++) {
     if (validHist[i].ym < targetYm) prevEndVal = validHist[i].tot;
   }
+  const endPt = monthPts.length ? monthPts[monthPts.length - 1] : null;
   const startVal = prevEndVal !== null ? prevEndVal : (monthPts.length ? monthPts[0].tot : totalAssets);
-  const endVal = monthPts.length ? monthPts[monthPts.length - 1].tot : totalAssets;
+  const endVal = endPt ? endPt.tot : totalAssets;
   const deltaVal = endVal - startVal;
   const deltaPct = startVal > 0 ? (deltaVal / startVal) * 100 : 0;
+
+  const snapTw = endPt ? endPt.tw : twTotal;
+  const snapUs = endPt ? endPt.us : usTotal;
+  const snapCash = endPt ? Math.max(0, endPt.tot - endPt.tw - endPt.us) : cashTotal;
+  const snapTot = endVal > 0 ? endVal : (totalAssets > 0 ? totalAssets : 1);
 
   let peakAll = endVal;
   validHist.forEach(function (p) { if (p.ym <= targetYm && p.tot > peakAll) peakAll = p.tot; });
@@ -1295,29 +1336,34 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
   twRows.forEach(function (r) {
     const dt = r[twMap.date], sym = r[twMap.ticker];
     if (!dt || !sym) return;
-    const kind = r[twMap.kind], pxStr = r[twMap.price], qtyVal = r[twMap.shares], side = r[twMap.side];
+    const kind = r[twMap.kind], pxStr = r[twMap.price], qtyVal = r[twMap.shares];
+    const side = normalizeSideLabel_(r[twMap.side]);
     if (String(kind) === "定期定額" && String(pxStr || "").trim() === "") pendingDcaCount++;
     if (normYm_(dt) !== targetYm || parseNum_(qtyVal) <= 0) return;
     const amt = parseNum_(r[twMap.amount]);
     if (side === "買入") twBuyTwd += amt; else twSellTwd += amt;
-    monthTrades.push({ date: dt, mkt: "台股", side: side, sym: sym, qty: qtyVal, amtStr: fmtTwd_(amt, false) });
+    monthTrades.push({ date: dt, dateIso: normDateIso_(dt), mkt: "台股", side: side, sym: sym, qty: qtyVal, amtStr: fmtTwd_(amt, false) });
   });
 
   usRows.forEach(function (r) {
     const dt = r[usMap.date], sym = r[usMap.ticker], qtyRaw = r[usMap.shares];
     if (!dt || !sym || normYm_(dt) !== targetYm || parseNum_(qtyRaw) <= 0) return;
-    const px = parseNum_(r[usMap.price]), qty = parseNum_(qtyRaw), side = r[usMap.side];
+    const px = parseNum_(r[usMap.price]), qty = parseNum_(qtyRaw);
+    const side = normalizeSideLabel_(r[usMap.side]);
     const usd = px > 0 ? px * qty : parseNum_(r[usMap.amount]);
     if (side === "買入") usBuyUsd += usd; else usSellUsd += usd;
-    monthTrades.push({ date: dt, mkt: "美股", side: side, sym: sym, qty: qtyRaw, amtStr: "USD $" + usd.toFixed(2) });
+    monthTrades.push({ date: dt, dateIso: normDateIso_(dt), mkt: "美股", side: side, sym: sym, qty: qtyRaw, amtStr: "USD $" + usd.toFixed(2) });
+  });
+  monthTrades.sort(function (a, b) {
+    return a.dateIso < b.dateIso ? -1 : (a.dateIso > b.dateIso ? 1 : 0);
   });
 
   // Check next month's RSU vestings (optional)
   const ymParts = String(targetYm || "").split("-");
   let nextYm = "";
   if (ymParts.length === 2) {
-    const nd = new Date(Number(ymParts[0]), Number(ymParts[1]), 1);
-    nextYm = nd.getFullYear() + "-" + (nd.getMonth() + 1 < 10 ? "0" + (nd.getMonth() + 1) : String(nd.getMonth() + 1));
+    const nd = new Date(Date.UTC(Number(ymParts[0]), Number(ymParts[1]), 1));
+    nextYm = nd.getUTCFullYear() + "-" + (nd.getUTCMonth() + 1 < 10 ? "0" + (nd.getUTCMonth() + 1) : String(nd.getUTCMonth() + 1));
   }
   const rsuSh = resolveSheetByRole_(ss, "rsu");
   const rsuAll = rsuSh ? rsuSh.getDataRange().getDisplayValues() : [];
@@ -1331,7 +1377,7 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
     }
   });
 
-  const safeTot = totalAssets > 0 ? totalAssets : 1;
+  const safeTot = snapTot;
   const safeTitle = escapeHtml_(title);
   const safeSheetUrl = escapeHtml_(sheetUrl);
   const safeTargetYm = escapeHtml_(targetYm);
@@ -1372,11 +1418,11 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
           "</td>" +
         "</tr></table>" +
 
-        "<h3 style='font-size:15px;margin:18px 0 8px;'>1. 最新三大資產配置結構</h3>" +
+        "<h3 style='font-size:15px;margin:18px 0 8px;'>1. " + safeTargetYm + " 三大資產配置結構快照</h3>" +
         "<div style='font-size:13.5px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;line-height:1.8;'>" +
-          "• <b>台股部位</b>：" + fmtTwd_(twTotal, false) + "（<b>" + ((twTotal / safeTot) * 100).toFixed(1) + "%</b>）<br/>" +
-          "• <b>美股部位</b>：" + fmtTwd_(usTotal, false) + "（<b>" + ((usTotal / safeTot) * 100).toFixed(1) + "%</b>）<br/>" +
-          "• <b>現金與外幣部位</b>：" + fmtTwd_(cashTotal, false) + "（<b>" + ((cashTotal / safeTot) * 100).toFixed(1) + "%</b>）" +
+          "• <b>台股部位</b>：" + fmtTwd_(snapTw, false) + "（<b>" + ((snapTw / safeTot) * 100).toFixed(1) + "%</b>）<br/>" +
+          "• <b>美股部位</b>：" + fmtTwd_(snapUs, false) + "（<b>" + ((snapUs / safeTot) * 100).toFixed(1) + "%</b>）<br/>" +
+          "• <b>現金與外幣部位</b>：" + fmtTwd_(snapCash, false) + "（<b>" + ((snapCash / safeTot) * 100).toFixed(1) + "%</b>）" +
         "</div>" +
 
         "<h3 style='font-size:15px;margin:18px 0 8px;'>2. " + safeTargetYm + " 買賣交易明細（共 " + monthTrades.length + " 筆）</h3>" +

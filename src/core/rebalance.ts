@@ -26,6 +26,7 @@ export function getDefaultMonthlyInvestTwd(m: DashboardModel | null | undefined)
 /**
  * Computes normalized target weights, category allocation deltas, and per-holding
  * execution suggestions for either inflow-only or full buy/sell rebalancing.
+ * Caps sell suggestions at each holding's current market value and surfaces RSU constraint warnings.
  */
 export function computeRebalancePlan(
   m: DashboardModel,
@@ -92,13 +93,20 @@ export function computeRebalancePlan(
   }
 
   const orderRows: RebalanceOrderRow[] = [];
+  const warnings: string[] = [];
+  const unallocatedSellByCategory: Partial<Record<RebalanceCategory, number>> = {};
+
   for (const cat of REBALANCE_CATEGORIES) {
     const dCat = catDelta[cat];
     const candidates = m.holdings.filter(
       (h) => h.category === cat && !h.isRsu && h.key !== "GOOG_UNVESTED"
     );
+    const rsuLockedVal = m.holdings
+      .filter((h) => h.category === cat && (h.isRsu || h.key === "GOOG_UNVESTED"))
+      .reduce((s, h) => s + Math.max(0, h.valueTwd), 0);
+
     if (candidates.length === 0) {
-      if (Math.abs(dCat) >= 500) {
+      if (dCat >= 500) {
         const fallbackTicker = cat === "台股" ? "TPE:0050" : cat === "美股" ? "VT" : null;
         const refPx = fallbackTicker ? m.benchHelper.getTwdPrice(fallbackTicker, todayIso) || 0 : 0;
         orderRows.push({
@@ -111,23 +119,47 @@ export function computeRebalancePlan(
           marketPrice: cat === "美股" && refPx > 0 ? refPx / m.usdTwd : refPx,
           afterValTwd: Math.max(0, dCat)
         });
+      } else if (dCat <= -500) {
+        const unmet = Math.abs(dCat);
+        unallocatedSellByCategory[cat] = unmet;
+        warnings.push(
+          rsuLockedVal > 0
+            ? `「${cat}」排除公司 RSU（NT$${Math.round(rsuLockedVal).toLocaleString("en-US")}）後無可賣非 RSU 部位，尚有 NT$${Math.round(unmet).toLocaleString("en-US")} 調節差額無法自動拆單。`
+            : `「${cat}」目前無可賣部位，尚有 NT$${Math.round(unmet).toLocaleString("en-US")} 賣出差額無法拆單。`
+        );
       }
       continue;
     }
 
-    const catSubTotal = candidates.reduce((s, h) => s + h.valueTwd, 0);
+    const catSubTotal = candidates.reduce((s, h) => s + Math.max(0, h.valueTwd), 0);
+    let effectiveCatDelta = dCat;
+    if (dCat < 0 && Math.abs(dCat) > catSubTotal) {
+      const unmet = Math.abs(dCat) - catSubTotal;
+      effectiveCatDelta = -catSubTotal;
+      if (unmet >= 1) {
+        unallocatedSellByCategory[cat] = unmet;
+        warnings.push(
+          rsuLockedVal > 0
+            ? `「${cat}」排除公司 RSU 後可賣部位僅 NT$${Math.round(catSubTotal).toLocaleString("en-US")}，賣出建議已依各持股現值上限裁切，尚餘 NT$${Math.round(unmet).toLocaleString("en-US")} 需待 RSU 處分或以新資金稀釋。`
+            : `「${cat}」可賣總市值僅 NT$${Math.round(catSubTotal).toLocaleString("en-US")}，已依各持股現值上限裁切，尚餘 NT$${Math.round(unmet).toLocaleString("en-US")} 無法賣出。`
+        );
+      }
+    }
+
     for (const h of candidates) {
-      const shareW = catSubTotal > 0 ? h.valueTwd / catSubTotal : 1 / candidates.length;
-      const itemDelta = dCat * shareW;
+      const safeCur = Math.max(0, h.valueTwd);
+      const shareW = catSubTotal > 0 ? safeCur / catSubTotal : 1 / candidates.length;
+      const rawDelta = effectiveCatDelta * shareW;
+      const itemDelta = rawDelta < 0 ? Math.max(-safeCur, rawDelta) : rawDelta;
       orderRows.push({
         name: h.name,
         ticker: h.ticker,
         category: cat,
-        curValTwd: h.valueTwd,
+        curValTwd: safeCur,
         deltaTwd: itemDelta,
         isUsd: h.isUsdPrice,
         marketPrice: h.marketPrice,
-        afterValTwd: Math.max(0, h.valueTwd + itemDelta)
+        afterValTwd: Math.max(0, safeCur + itemDelta)
       });
     }
   }
@@ -143,7 +175,9 @@ export function computeRebalancePlan(
     postTotalTwd,
     catDelta,
     categories,
-    orderRows
+    orderRows,
+    warnings,
+    unallocatedSellByCategory
   };
 }
 
@@ -155,7 +189,10 @@ export function computeLeveragePlan(
   rawTargetLev: number | undefined,
   todayIso = todayIsoStr()
 ): LeveragePlan {
-  const targetLev = Number(rawTargetLev) || Number(m.effLeverage.toFixed(2)) || 1.15;
+  const parsedLev =
+    rawTargetLev !== undefined && rawTargetLev !== null ? Number(rawTargetLev) : Number.NaN;
+  const fallbackLev = Number.isFinite(m.effLeverage) ? Number(m.effLeverage.toFixed(2)) : 1.15;
+  const targetLev = Number.isFinite(parsedLev) && parsedLev >= 0 ? parsedLev : fallbackLev;
   const targetExposureTwd = targetLev * m.totalAssets;
   const deltaExposureTwd = targetExposureTwd - m.totalExposure;
 

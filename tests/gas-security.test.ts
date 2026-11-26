@@ -543,4 +543,25 @@ describe("Apps Script Code.gs P0 security & validation", () => {
     expect(lockCalls.waitLock).toBe(6);
     expect(lockCalls.releaseLock).toBe(6);
   });
+
+  it("sorts reversed history and normalizes 買進/BUY sides in buildStandaloneMonthlyReport_", () => {
+    const { ctx, scriptProps, sentEmails } = loadGasSandbox();
+    const token = "e".repeat(64);
+    scriptProps.set("PWA_API_TOKEN", token);
+
+    // Default mock sheet has 歷史紀錄 reversed (2026/02/15 before 2026/01/15),
+    // TW trade with side "買進" (50,000), and US trade with side "BUY" ($1,000) in 2026-01
+    ctx.sendMonthlyReportNow({ email: "owner@example.com", yearMonth: "2026-01" }, token);
+    ctx.sendMonthlyReportNow({ email: "owner@example.com", yearMonth: "2026-02" }, token);
+
+    const janHtml = sentEmails[0].htmlBody;
+    // "買進" and "BUY" must be counted as buys, NOT sells
+    expect(janHtml).toContain("台股買入 NT$50,000 ／ 賣出 NT$0");
+    expect(janHtml).toContain("美股買入 USD $1000.00 ／ 賣出 USD $0.00");
+
+    const febHtml = sentEmails[1].htmlBody;
+    // Reversed history must still recognize Jan (215,000) as prevEndVal for Feb (230,000) -> +NT$15,000
+    expect(febHtml).toContain("+NT$15,000");
+    expect(febHtml).toContain("NT$230,000");
+  });
 });

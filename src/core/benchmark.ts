@@ -14,6 +14,18 @@ interface BenchPoint {
   px: number;
 }
 
+function sortAndDedupeSeries(pts: BenchPoint[]): BenchPoint[] {
+  const byIso = new Map<string, number>();
+  for (const p of pts) {
+    if (p.iso && p.px > 0) {
+      byIso.set(p.iso, p.px);
+    }
+  }
+  return Array.from(byIso.entries())
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([iso, px]) => ({ iso, px }));
+}
+
 export function parseBenchmarkSeries(
   sheetsOrRows: SheetsRecord | SheetRow[] | null | undefined,
   usdTwd: number,
@@ -49,22 +61,28 @@ export function parseBenchmarkSeries(
     }
   }
 
-  // Fallback anchors from trade logs & live holdings if the benchmark cache sheet is still initializing
+  // Record which symbols had empty benchmark cache BEFORE inserting trade-log fallbacks
+  const emptyAtStart = new Set<string>(
+    Object.keys(seriesMap).filter((k) => seriesMap[k].length === 0)
+  );
   const todayIso = todayIsoStr();
-  for (const l of allTradeLogs || []) {
-    if (l.dateIso && l.pxNum > 0 && seriesMap[l.sym] && seriesMap[l.sym].length === 0) {
-      const adjPx = l.splitMult > 1 ? l.pxNum / l.splitMult : l.pxNum;
-      seriesMap[l.sym].push({ iso: l.dateIso, px: adjPx });
-    }
+  const ascAnchors = (allTradeLogs || [])
+    .filter((l) => Boolean(l && l.dateIso && l.pxNum > 0 && emptyAtStart.has(l.sym)))
+    .slice()
+    .sort((a, b) => ((a.dateIso || "") < (b.dateIso || "") ? -1 : (a.dateIso || "") > (b.dateIso || "") ? 1 : 0));
+
+  for (const l of ascAnchors) {
+    const adjPx = l.splitMult > 1 ? l.pxNum / l.splitMult : l.pxNum;
+    seriesMap[l.sym].push({ iso: l.dateIso as string, px: adjPx });
   }
   for (const k of ["TPE:0050", "VT", "VOO", "QQQ"]) {
     if (tickerMap && tickerMap[k] && tickerMap[k].marketPrice > 0) {
       seriesMap[k].push({ iso: todayIso, px: tickerMap[k].marketPrice });
     }
-    seriesMap[k].sort((a, b) => (a.iso < b.iso ? -1 : a.iso > b.iso ? 1 : 0));
+    seriesMap[k] = sortAndDedupeSeries(seriesMap[k]);
   }
   if (usdTwd > 0) seriesMap["USDTWD"].push({ iso: todayIso, px: usdTwd });
-  seriesMap["USDTWD"].sort((a, b) => (a.iso < b.iso ? -1 : a.iso > b.iso ? 1 : 0));
+  seriesMap["USDTWD"] = sortAndDedupeSeries(seriesMap["USDTWD"]);
 
   function lookupAtOrBefore(key: string, iso: string): number | null {
     const arr = seriesMap[key];
