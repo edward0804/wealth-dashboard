@@ -1,4 +1,4 @@
-const CACHE_NAME = "wealth-pwa-shell-63f124b7eb23";
+const CACHE_NAME = "wealth-pwa-shell-b1b59cda63d3";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
