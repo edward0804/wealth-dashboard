@@ -109,6 +109,7 @@ export function createAutoRefreshController(opts: AutoRefreshOptions): AutoRefre
 
   const markSynced = (timestampMs?: number) => {
     generation += 1;
+    inFlight = null;
     clearRetryTimer();
     lastSuccessAt = timestampMs ?? now();
     lastFailed = false;

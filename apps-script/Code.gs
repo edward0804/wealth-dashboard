@@ -315,15 +315,17 @@ function isValidModalNonce_(token) {
 }
 
 function checkAndIncrementEmailRateLimit_() {
-  const cache = CacheService.getScriptCache();
-  const bucket = Utilities.formatDate(new Date(), "UTC", "yyyyMMddHH");
-  const key = "REPORT_EMAIL_RATE:" + bucket;
-  const parsed = Number(cache.get(key) || 0);
-  const count = isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
-  if (count >= EMAIL_RATE_LIMIT_MAX_PER_HOUR_) {
-    throw new Error("寄信頻率超過每小時上限（最多 " + EMAIL_RATE_LIMIT_MAX_PER_HOUR_ + " 封），請稍後再試");
-  }
-  cache.put(key, String(count + 1), 3600);
+  return withScriptLock_(function () {
+    const cache = CacheService.getScriptCache();
+    const bucket = Utilities.formatDate(new Date(), "UTC", "yyyyMMddHH");
+    const key = "REPORT_EMAIL_RATE:" + bucket;
+    const parsed = Number(cache.get(key) || 0);
+    const count = isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+    if (count >= EMAIL_RATE_LIMIT_MAX_PER_HOUR_) {
+      throw new Error("寄信頻率超過每小時上限（最多 " + EMAIL_RATE_LIMIT_MAX_PER_HOUR_ + " 封），請稍後再試");
+    }
+    cache.put(key, String(count + 1), 3600);
+  });
 }
 
 function resetPwaTokenFromSheetMenu(modalNonce) {
@@ -642,8 +644,8 @@ function openDashboardModal() {
   const modalNonce = issueModalNonce_();
   const nonceTag = "<script>window.__GAS_MODAL_NONCE__=" + JSON.stringify(modalNonce).replace(/</g, "\\u003c") + ";</script>";
   const rawHtml = HtmlService.createHtmlOutputFromFile("Index").getContent();
-  const injectedHtml = /<\/head>/i.test(rawHtml)
-    ? rawHtml.replace(/<\/head>/i, function (m) { return nonceTag + m; })
+  const injectedHtml = /<head[^>]*>/i.test(rawHtml)
+    ? rawHtml.replace(/<head[^>]*>/i, function (m) { return m + nonceTag; })
     : (nonceTag + rawHtml);
   const html = HtmlService.createHtmlOutput(injectedHtml)
     .setWidth(1600)
@@ -890,6 +892,16 @@ function submitTrade(payload, clientToken) {
       if (!sh) throw new Error("找不到《台股交易明細》工作表");
       if (typeof sh.getName === "function") tradeSheetName = sh.getName();
       tradeColMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 9), TW_TRADE_HEADER_SPECS_);
+      if (
+        tradeColMap.date < 0 ||
+        tradeColMap.side < 0 ||
+        tradeColMap.ticker < 0 ||
+        tradeColMap.amount < 0 ||
+        tradeColMap.price < 0 ||
+        tradeColMap.shares < 0
+      ) {
+        throw new Error("《" + tradeSheetName + "》欄位表頭不完整，無法解析日期／買賣別／代碼／金額／成交股價／股數欄位");
+      }
       const nextRow = findNextAppendRow_(sh, tradeColMap.date);
       const isPendingDca = tradeType === "定期定額" && priceVal === null;
       if (isPendingDca) {
@@ -923,6 +935,16 @@ function submitTrade(payload, clientToken) {
       if (!sh) throw new Error("找不到《美股交易明細》工作表");
       if (typeof sh.getName === "function") tradeSheetName = sh.getName();
       tradeColMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 9), US_TRADE_HEADER_SPECS_);
+      if (
+        tradeColMap.date < 0 ||
+        tradeColMap.side < 0 ||
+        tradeColMap.ticker < 0 ||
+        tradeColMap.amount < 0 ||
+        tradeColMap.price < 0 ||
+        tradeColMap.shares < 0
+      ) {
+        throw new Error("《" + tradeSheetName + "》欄位表頭不完整，無法解析日期／買賣別／代碼／金額／成交股價／股數欄位");
+      }
       const isDividend = tradeType === "股利";
       if (!isDividend && (priceVal === null || priceVal <= 0)) {
         throw new Error("美股買賣請填寫大於 0 的成交股價 (USD)");
@@ -953,23 +975,34 @@ function submitTrade(payload, clientToken) {
       const ovFormulas = getOverviewFormulas_(ss);
       const ovMap = resolveHeaderMap_(ovFormulas[0] || [], OVERVIEW_HEADER_SPECS_);
       let matchedIdx = null;
-      for (let i = 1; i < ovFormulas.length; i++) {
-        const rTicker = extractRowTicker_(ovFormulas[i], ovMap);
-        const rTitle = String(ovFormulas[i][ovMap.name] || "").trim().toUpperCase();
-        if (rTicker === ticker || rTitle === ticker || rTitle === ticker.replace("TPE:", "")) {
-          matchedIdx = i;
-          break;
+      if (ovMap.name >= 0) {
+        for (let i = 1; i < ovFormulas.length; i++) {
+          const rTicker = extractRowTicker_(ovFormulas[i], ovMap);
+          const rTitle = String(ovFormulas[i][ovMap.name] || "").trim().toUpperCase();
+          if (rTicker === ticker || rTitle === ticker || rTitle === ticker.replace("TPE:", "")) {
+            matchedIdx = i;
+            break;
+          }
         }
       }
 
       if (matchedIdx !== null) {
-        const qtyCell = String(ovFormulas[matchedIdx][ovMap.qty] || "").trim();
-        if (payload.syncOverviewStatic !== false && sharesVal > 0 && dObj <= new Date() && qtyCell.indexOf("=") !== 0) {
-          const oldQty = Number(qtyCell || 0);
-          const newQty = Math.max(0, Number((oldQty + (side === "買入" ? sharesVal : -sharesVal)).toFixed(6)));
-          ov.getRange(matchedIdx + 1, ovMap.qty + 1).setValue(newQty);
+        if (ovMap.qty >= 0) {
+          const qtyCell = String(ovFormulas[matchedIdx][ovMap.qty] || "").trim();
+          if (payload.syncOverviewStatic !== false && sharesVal > 0 && dObj <= new Date() && qtyCell.indexOf("=") !== 0) {
+            const oldQty = Number(qtyCell || 0);
+            const newQty = Math.max(0, Number((oldQty + (side === "買入" ? sharesVal : -sharesVal)).toFixed(6)));
+            ov.getRange(matchedIdx + 1, ovMap.qty + 1).setValue(newQty);
+          }
         }
-      } else if (side === "買入" && payload.addToOverview !== false) {
+      } else if (
+        side === "買入" &&
+        payload.addToOverview !== false &&
+        ovMap.name >= 0 &&
+        ovMap.qty >= 0 &&
+        ovMap.unitPrice >= 0 &&
+        ovMap.valueTwd >= 0
+      ) {
         const valColLetter = colIdxToLetter_(ovMap.valueTwd);
         const qtyColLetter = colIdxToLetter_(ovMap.qty);
         const pxColLetter = colIdxToLetter_(ovMap.unitPrice);
@@ -1065,6 +1098,9 @@ function fillPendingDca(payload, clientToken) {
     const sh = resolveSheetByRole_(ss, "twTrades");
     if (!sh) throw new Error("找不到《台股交易明細》工作表");
     const colMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 9), TW_TRADE_HEADER_SPECS_);
+    if (colMap.price < 0) {
+      throw new Error("《台股交易明細》欄位表頭不完整，找不到「成交股價」欄位");
+    }
     const priceCol1 = colMap.price + 1;
     const cur = sh.getRange(rowNumber, priceCol1).getDisplayValue();
     if (cur !== "") throw new Error("該列已有成交價格：" + cur);
@@ -1092,6 +1128,9 @@ function updateCashBalance(payload, clientToken) {
     const ov = resolveSheetByRole_(ss, "overview");
     if (!ov) throw new Error("找不到《整體財務狀況》工作表");
     const ovMap = resolveHeaderMap_(getSheetHeaderRow_(ov, 8), OVERVIEW_HEADER_SPECS_);
+    if (ovMap.name < 0 || ovMap.valueTwd < 0) {
+      throw new Error("《整體財務狀況》欄位表頭不完整，找不到「資產項目」或「台幣現值」欄位");
+    }
     const maxR = Math.max(30, ov.getLastRow());
     const titles = ov.getRange(1, ovMap.name + 1, maxR, 1).getDisplayValues();
     let targetRow = null;
@@ -1159,6 +1198,9 @@ function updateInitialCost(payload, clientToken) {
     if (!ov) throw new Error("找不到《整體財務狀況》工作表");
     const headerRow = getSheetHeaderRow_(ov, 12);
     const ovMap = resolveHeaderMap_(headerRow, OVERVIEW_HEADER_SPECS_);
+    if (ovMap.name < 0) {
+      throw new Error("《整體財務狀況》欄位表頭不完整，找不到「資產項目」欄位");
+    }
 
     const maxR = Math.max(45, ov.getLastRow());
     const titles = ov.getRange(1, ovMap.name + 1, maxR, 1).getDisplayValues();
@@ -1678,6 +1720,9 @@ function recordDailyHistorySnapshot() {
 
     const ovVals = ovSh.getDataRange().getDisplayValues();
     const ovMap = resolveHeaderMap_(ovVals[0] || [], OVERVIEW_HEADER_SPECS_);
+    if (ovMap.name < 0 || ovMap.valueTwd < 0) {
+      return { ok: false, skipped: "missing_overview_columns" };
+    }
     let twRaw = "", usRaw = "", totRaw = "";
     ovVals.slice(1).forEach(function (r) {
       const title = String(r[ovMap.name] || "").trim();
@@ -1696,6 +1741,9 @@ function recordDailyHistorySnapshot() {
 
     const histAll = histSh.getDataRange().getDisplayValues();
     const histMap = resolveHeaderMap_(histAll[0] || [], HISTORY_HEADER_SPECS_);
+    if (histMap.date < 0 || histMap.total < 0) {
+      return { ok: false, skipped: "missing_history_columns" };
+    }
     const tz = Session.getScriptTimeZone() || "Asia/Taipei";
     const todayParts = Utilities.formatDate(new Date(), tz, "yyyy/M/d");
     const todayIso = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");

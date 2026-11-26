@@ -5,9 +5,11 @@ import type {
   RebalanceCategorySummary,
   RebalanceOrderRow,
   RebalancePlan,
+  RebalancePlanOptions,
   RebalanceTargets
 } from "../types/sheets";
 import { todayIsoStr } from "../utils/dates";
+import { formatTwdValue } from "../utils/formatters";
 
 const REBALANCE_CATEGORIES: readonly RebalanceCategory[] = ["台股", "美股", "現金"];
 
@@ -31,8 +33,11 @@ export function getDefaultMonthlyInvestTwd(m: DashboardModel | null | undefined)
 export function computeRebalancePlan(
   m: DashboardModel,
   targets: RebalanceTargets,
-  todayIso = todayIsoStr()
+  todayIso = todayIsoStr(),
+  opts: RebalancePlanOptions = {}
 ): RebalancePlan {
+  const hideAmounts = Boolean(opts.hideAmounts);
+  const fmtWarnTwd = (val: number): string => formatTwdValue(val, hideAmounts);
   const twPct = Number(targets.twPct) || 0;
   const usPct = Number(targets.usPct) || 0;
   const cashPct = Number(targets.cashPct) || 0;
@@ -124,8 +129,8 @@ export function computeRebalancePlan(
         unallocatedSellByCategory[cat] = unmet;
         warnings.push(
           rsuLockedVal > 0
-            ? `「${cat}」排除公司 RSU（NT$${Math.round(rsuLockedVal).toLocaleString("en-US")}）後無可賣非 RSU 部位，尚有 NT$${Math.round(unmet).toLocaleString("en-US")} 調節差額無法自動拆單。`
-            : `「${cat}」目前無可賣部位，尚有 NT$${Math.round(unmet).toLocaleString("en-US")} 賣出差額無法拆單。`
+            ? `「${cat}」排除公司 RSU（${fmtWarnTwd(rsuLockedVal)}）後無可賣非 RSU 部位，尚有 ${fmtWarnTwd(unmet)} 調節差額無法自動拆單。`
+            : `「${cat}」目前無可賣部位，尚有 ${fmtWarnTwd(unmet)} 賣出差額無法拆單。`
         );
       }
       continue;
@@ -140,8 +145,8 @@ export function computeRebalancePlan(
         unallocatedSellByCategory[cat] = unmet;
         warnings.push(
           rsuLockedVal > 0
-            ? `「${cat}」排除公司 RSU 後可賣部位僅 NT$${Math.round(catSubTotal).toLocaleString("en-US")}，賣出建議已依各持股現值上限裁切，尚餘 NT$${Math.round(unmet).toLocaleString("en-US")} 需待 RSU 處分或以新資金稀釋。`
-            : `「${cat}」可賣總市值僅 NT$${Math.round(catSubTotal).toLocaleString("en-US")}，已依各持股現值上限裁切，尚餘 NT$${Math.round(unmet).toLocaleString("en-US")} 無法賣出。`
+            ? `「${cat}」排除公司 RSU 後可賣部位僅 ${fmtWarnTwd(catSubTotal)}，賣出建議已依各持股現值上限裁切，尚餘 ${fmtWarnTwd(unmet)} 需待 RSU 處分或以新資金稀釋。`
+            : `「${cat}」可賣總市值僅 ${fmtWarnTwd(catSubTotal)}，已依各持股現值上限裁切，尚餘 ${fmtWarnTwd(unmet)} 無法賣出。`
         );
       }
     }

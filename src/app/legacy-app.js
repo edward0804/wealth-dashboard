@@ -1179,7 +1179,7 @@ function renderRebalancePage(m) {
   syncPair("rebUsRange", "rebUsInput", rt.usPct);
   syncPair("rebCashRange", "rebCashInput", rt.cashPct);
 
-  const plan = computeRebalancePlan(m, rt);
+  const plan = computeRebalancePlan(m, rt, undefined, { hideAmounts: state.hideAmounts });
   const { rawSumPct: rawSum, isSumOk, totCurTwd: totCur, postTotalTwd: postTotal, inflowAmtTwd: inflowAmt, orderRows } = plan;
 
   const sumBadge = document.getElementById("rebSumPctBadge");

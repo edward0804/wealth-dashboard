@@ -433,6 +433,10 @@ export interface RebalanceOrderRow {
   afterValTwd: number;
 }
 
+export interface RebalancePlanOptions {
+  hideAmounts?: boolean;
+}
+
 export interface RebalancePlan {
   rawSumPct: number;
   isSumOk: boolean;

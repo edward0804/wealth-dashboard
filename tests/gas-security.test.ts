@@ -54,8 +54,12 @@ function createMockSheet(name: string, initialRows: unknown[][], initialFormulas
       getDisplayValues: () => rows.map((r) => r.map((v) => (v === null || v === undefined ? "" : String(v)))),
       getFormulas: () => rows.map((r, ri) => r.map((_, ci) => (formulas[ri] && formulas[ri][ci]) || ""))
     }),
-    getRange: (r: number, c: number, numR = 1, numC = 1) => ({
-      getDisplayValues: () => {
+    getRange: (r: number, c: number, numR = 1, numC = 1) => {
+      if (!Number.isInteger(r) || r < 1 || !Number.isInteger(c) || c < 1) {
+        throw new RangeError(`Invalid sheet range coordinates: row=${r}, col=${c}`);
+      }
+      return {
+        getDisplayValues: () => {
         const out: string[][] = [];
         for (let ri = 0; ri < numR; ri++) {
           const line: string[] = [];
@@ -116,7 +120,8 @@ function createMockSheet(name: string, initialRows: unknown[][], initialFormulas
       setNumberFormat: () => {},
       setFontWeight: () => {},
       setBackground: () => {}
-    }),
+      };
+    },
     insertRowAfter: (afterRow: number) => {
       rows.splice(afterRow, 0, []);
       formulas.splice(afterRow, 0, []);
@@ -180,7 +185,7 @@ function loadGasSandbox(customSheets?: Record<string, MockSheet>) {
   const scriptProps = new Map<string, string>();
   const userProps = new Map<string, string>();
   const scriptCache = new Map<string, string>();
-  const sentEmails: Array<{ to: string; subject: string; htmlBody: string }> = [];
+  const sentEmails: Array<{ to: string; subject: string; htmlBody: string; lockHeldDuringSend: boolean }> = [];
   const shownModals: Array<{ html: string; title: string }> = [];
   const lockCalls = { waitLock: 0, releaseLock: 0 };
 
@@ -208,7 +213,8 @@ function loadGasSandbox(customSheets?: Record<string, MockSheet>) {
   };
 
   const htmlServiceCreateFromFile = vi.fn((_name: string) => ({
-    getContent: () => "<!DOCTYPE html><html><head><title>App</title></head><body>OK</body></html>",
+    getContent: () =>
+      '<!DOCTYPE html><html><head><title>App</title><script type="module">window.__BOOT__=1;</script></head><body>OK</body></html>',
     setTitle: function () { return this; },
     addMetaTag: function () { return this; },
     setXFrameOptionsMode: function () { return this; },
@@ -326,7 +332,10 @@ function loadGasSandbox(customSheets?: Record<string, MockSheet>) {
     },
     MailApp: {
       sendEmail: (opts: { to: string; subject: string; htmlBody: string }) => {
-        sentEmails.push(opts);
+        sentEmails.push({
+          ...opts,
+          lockHeldDuringSend: lockCalls.waitLock > lockCalls.releaseLock
+        });
       }
     },
     ScriptApp: {
@@ -384,10 +393,19 @@ describe("Apps Script Code.gs P0 security & validation", () => {
     const { ctx, shownModals, scriptProps } = loadGasSandbox();
     ctx.openDashboardModal();
     expect(shownModals).toHaveLength(1);
-    const match = shownModals[0].html.match(/window\.__GAS_MODAL_NONCE__="([^"]+)"/);
+    const modalHtml = shownModals[0].html;
+    const match = modalHtml.match(/window\.__GAS_MODAL_NONCE__="([^"]+)"/);
     expect(match).not.toBeNull();
     const modalNonce = match![1];
     expect(modalNonce.startsWith("MN1_")).toBe(true);
+
+    // Nonce script MUST be injected immediately after <head> and BEFORE any <script type="module">
+    const headIdx = modalHtml.indexOf("<head>");
+    const nonceIdx = modalHtml.indexOf("<script>window.__GAS_MODAL_NONCE__=");
+    const moduleScriptIdx = modalHtml.indexOf('<script type="module">');
+    expect(headIdx).toBeGreaterThanOrEqual(0);
+    expect(nonceIdx).toBe(headIdx + "<head>".length);
+    expect(moduleScriptIdx).toBeGreaterThan(nonceIdx);
 
     const payload = ctx.getPortfolioPayload(modalNonce) as { schemaVersion: number };
     expect(payload.schemaVersion).toBe(2);
@@ -407,7 +425,7 @@ describe("Apps Script Code.gs P0 security & validation", () => {
   });
 
   it("locks down sendMonthlyReportNow against htmlBody/subject injection, CRLF email injection, and abuse", () => {
-    const { ctx, scriptProps, sentEmails } = loadGasSandbox();
+    const { ctx, scriptProps, sentEmails, lockCalls } = loadGasSandbox();
     const token = "a".repeat(64);
     scriptProps.set("PWA_API_TOKEN", token);
 
@@ -432,11 +450,19 @@ describe("Apps Script Code.gs P0 security & validation", () => {
     expect(sentEmails[0].subject).not.toContain("PHISHING");
     expect(sentEmails[0].htmlBody).not.toContain("FREE MONEY");
     expect(sentEmails[0].htmlBody).toContain("2026-01");
+    // Rate-limit check acquires ScriptLock atomically and releases BEFORE MailApp.sendEmail runs
+    expect(lockCalls.waitLock).toBe(5);
+    expect(lockCalls.releaseLock).toBe(5);
+    for (const email of sentEmails) {
+      expect(email.lockHeldDuringSend).toBe(false);
+    }
 
-    // 6th email in same hour must be rate-limited
+    // 6th email in same hour must be rate-limited and still release ScriptLock
     expect(() =>
       ctx.sendMonthlyReportNow({ email: "owner@example.com", yearMonth: "2026-01" }, token)
     ).toThrow(/上限/);
+    expect(lockCalls.waitLock).toBe(6);
+    expect(lockCalls.releaseLock).toBe(6);
   });
 
   it("survives corrupted JSON in ScriptProperties when calling getPortfolioPayload", () => {
@@ -563,5 +589,70 @@ describe("Apps Script Code.gs P0 security & validation", () => {
     // Reversed history must still recognize Jan (215,000) as prevEndVal for Feb (230,000) -> +NT$15,000
     expect(febHtml).toContain("+NT$15,000");
     expect(febHtml).toContain("NT$230,000");
+  });
+
+  it("throws clean header-missing errors instead of calling getRange(row, 0) when Pass 3 returns -1", () => {
+    // Construct colliding headers where fallback slots are occupied by other fields so Pass 3 yields -1:
+    // - Overview col 0 = "目前股價" (occupies fallback 0 of "name"), col 3 = "備註" (occupies fallback 3 of "valueTwd")
+    // - TW trades col 0 = "股票代碼" (occupies fallback 0 of "date"), col 5 = "備註" (occupies fallback 5 of "price")
+    const badSheets: Record<string, MockSheet> = {
+      整體財務狀況: createMockSheet("整體財務狀況", [
+        ["目前股價", "持有股數", "佔比", "備註"],
+        ["50", "100", "10%", ""]
+      ]),
+      台股交易明細: createMockSheet("台股交易明細", [
+        ["股票代碼", "買賣別", "交易性質", "金額", "股數", "備註"],
+        ["TPE:0050", "買入", "定期定額", "25000", "", ""]
+      ]),
+      美股交易明細: createMockSheet("美股交易明細", [
+        ["股票代碼", "買賣別", "交易性質", "金額(USD)", "股數", "備註"],
+        ["VT", "買入", "一次買入", "1000", "10", ""]
+      ]),
+      歷史紀錄: createMockSheet("歷史紀錄", [["日期", "台股部位", "美股部位", "總資產"]]),
+      _大盤基準快取: createMockSheet("_大盤基準快取", [["TPE:0050", "Close"]])
+    };
+    const { ctx, scriptProps, lockCalls } = loadGasSandbox(badSheets);
+    const token = "f".repeat(64);
+    scriptProps.set("PWA_API_TOKEN", token);
+
+    expect(() => ctx.fillPendingDca({ rowNumber: 2, price: 55 }, token)).toThrow(/欄位表頭不完整.*成交股價/);
+    expect(() => ctx.updateCashBalance({ accountName: "台幣活存", amount: 5000 }, token)).toThrow(
+      /欄位表頭不完整.*資產項目/
+    );
+    expect(() => ctx.updateInitialCost({ holdingName: "0050", initQty: 100, initAvgCost: 50 }, token)).toThrow(
+      /欄位表頭不完整.*資產項目/
+    );
+    expect(() =>
+      ctx.submitTrade(
+        {
+          market: "TW",
+          side: "買入",
+          tradeType: "一次買入",
+          date: "2026-03-01",
+          ticker: "TPE:0050",
+          price: "50",
+          shares: "100"
+        },
+        token
+      )
+    ).toThrow(/欄位表頭不完整/);
+    expect(() =>
+      ctx.submitTrade(
+        {
+          market: "US",
+          side: "買入",
+          tradeType: "一次買入",
+          date: "2026-03-01",
+          ticker: "VT",
+          price: "100",
+          shares: "10"
+        },
+        token
+      )
+    ).toThrow(/欄位表頭不完整/);
+
+    // Every rejected write must still release LockService cleanly
+    expect(lockCalls.waitLock).toBe(5);
+    expect(lockCalls.releaseLock).toBe(5);
   });
 });

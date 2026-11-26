@@ -267,6 +267,62 @@ describe("auto-refresh lifecycle controller", () => {
     expect(scheduledRetries).toHaveLength(0);
   });
 
+  it("clears invalidated inFlight in markSynced() so an immediate manual trigger launches a fresh sync", async () => {
+    let nowMs = 200_000;
+    let resolveFirst!: (res: AutoRefreshResult) => void;
+    let resolveSecond!: (res: AutoRefreshResult) => void;
+    const reasons: AutoRefreshReason[] = [];
+
+    const ctrl = createAutoRefreshController({
+      now: () => nowMs,
+      canSync: () => true,
+      runSync: (reason) => {
+        reasons.push(reason);
+        if (reasons.length === 1) {
+          return new Promise<AutoRefreshResult>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return new Promise<AutoRefreshResult>((resolve) => {
+          resolveSecond = resolve;
+        });
+      }
+    });
+
+    // 1. Slow background sync starts
+    const p1 = ctrl.trigger("interval");
+    expect(ctrl.isSyncing()).toBe(true);
+    expect(reasons).toEqual(["interval"]);
+
+    // 2. Write or pairing succeeds mid-flight and calls markSynced()
+    nowMs = 201_000;
+    ctrl.markSynced(201_000);
+    expect(ctrl.isSyncing()).toBe(false);
+    expect(ctrl.getLastSuccessAt()).toBe(201_000);
+
+    // 3. User immediately hits manual refresh while p1 is STILL pending
+    const p2 = ctrl.trigger("manual");
+    expect(p2).not.toBe(p1);
+    expect(reasons).toEqual(["interval", "manual"]);
+    expect(ctrl.isSyncing()).toBe(true);
+
+    // 4. Stale p1 finally settles -> discarded, and MUST NOT clear p2's inFlight
+    nowMs = 203_000;
+    resolveFirst({ ok: true });
+    const res1 = await p1;
+    expect(res1).toEqual({ ok: false, error: "stale_sync_discarded" });
+    expect(ctrl.isSyncing()).toBe(true);
+    expect(ctrl.getLastSuccessAt()).toBe(201_000);
+
+    // 5. Fresh p2 succeeds and updates lastSuccessAt cleanly
+    nowMs = 205_000;
+    resolveSecond({ ok: true });
+    const res2 = await p2;
+    expect(res2).toEqual({ ok: true });
+    expect(ctrl.isSyncing()).toBe(false);
+    expect(ctrl.getLastSuccessAt()).toBe(205_000);
+  });
+
   it("binds visibilitychange, persisted pageshow, focus, online, and interval listeners cleanly", async () => {
     const docListeners = new Map<string, Set<(ev: unknown) => void>>();
     const winListeners = new Map<string, Set<(ev: unknown) => void>>();

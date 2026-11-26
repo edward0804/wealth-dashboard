@@ -144,5 +144,45 @@ describe("rebalance engine", () => {
     expect(plan.unallocatedSellByCategory["美股"]).toBeCloseTo(400_000, 2);
     expect(plan.warnings.length).toBeGreaterThan(0);
     expect(plan.warnings[0]).toContain("RSU");
+    expect(plan.warnings[0]).toContain("NT$200,000");
+    expect(plan.warnings[0]).toContain("NT$400,000");
+
+    // Privacy Mode (hideAmounts: true) must mask all warning amounts and leak zero raw digits
+    const privatePlan = computeRebalancePlan(
+      rsuHeavyModel,
+      { twPct: 60, usPct: 20, cashPct: 20, targetLev: 1.0, mode: "rebalance", newCashTwd: 0 },
+      "2026-06-15",
+      { hideAmounts: true }
+    );
+    expect(privatePlan.unallocatedSellByCategory["美股"]).toBeCloseTo(400_000, 2);
+    expect(privatePlan.warnings.length).toBeGreaterThan(0);
+    for (const w of privatePlan.warnings) {
+      expect(w).toContain("NT$ ****");
+      expect(w).not.toMatch(/NT\$\s*\d/);
+      expect(w).not.toContain("200,000");
+      expect(w).not.toContain("400,000");
+    }
+
+    // Also verify Privacy Mode when a category has ZERO non-RSU candidates (100% RSU locked)
+    const rsuOnlyUsModel = {
+      ...rsuHeavyModel,
+      holdings: rsuHeavyModel.holdings.filter((h) => h.ticker !== "VT").map((h) =>
+        h.isRsu ? { ...h, valueTwd: 800_000 } : h
+      )
+    };
+    const privateRsuOnlyPlan = computeRebalancePlan(
+      rsuOnlyUsModel,
+      { twPct: 60, usPct: 20, cashPct: 20, targetLev: 1.0, mode: "rebalance", newCashTwd: 0 },
+      "2026-06-15",
+      { hideAmounts: true }
+    );
+    expect(privateRsuOnlyPlan.warnings.length).toBeGreaterThan(0);
+    for (const w of privateRsuOnlyPlan.warnings) {
+      expect(w).toContain("RSU");
+      expect(w).toContain("NT$ ****");
+      expect(w).not.toMatch(/NT\$\s*\d/);
+      expect(w).not.toContain("800,000");
+      expect(w).not.toContain("600,000");
+    }
   });
 });

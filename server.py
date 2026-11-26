@@ -839,6 +839,8 @@ def handle_add_trade(payload: dict) -> dict:
         tr_title = resolve_sheet_title_by_role(sheet_titles, "twTrades") or "台股交易明細"
         tr_rows = run_gsheets_json(["readonly", "read", sid, f"{_qsheet(tr_title)}!A:Z", "--json"])
         tr_map = resolve_header_map(tr_rows[0] if tr_rows else None, TW_TRADE_HEADER_SPECS)
+        if any(tr_map[k] < 0 for k in ("date", "side", "ticker", "amount", "price", "shares")):
+            raise ValueError(f"《{tr_title}》欄位表頭不完整，無法解析日期／買賣別／代碼／金額／股價／股數欄位")
         next_row = max(2, len(tr_rows) + 1)
 
         amt_l = col_idx_to_letter(tr_map["amount"])
@@ -888,6 +890,8 @@ def handle_add_trade(payload: dict) -> dict:
         tr_title = resolve_sheet_title_by_role(sheet_titles, "usTrades") or "美股交易明細"
         us_rows = run_gsheets_json(["readonly", "read", sid, f"{_qsheet(tr_title)}!A:Z", "--json"])
         tr_map = resolve_header_map(us_rows[0] if us_rows else None, US_TRADE_HEADER_SPECS)
+        if any(tr_map[k] < 0 for k in ("date", "side", "ticker", "amount", "price", "shares")):
+            raise ValueError(f"《{tr_title}》欄位表頭不完整，無法解析日期／買賣別／代碼／金額／股價／股數欄位")
         next_row = max(2, len(us_rows) + 1)
 
         pairs_us = [
@@ -928,7 +932,7 @@ def handle_add_trade(payload: dict) -> dict:
     if matched_idx is not None:
         r = ov_formulas[matched_idx]
         b_cell = r[ov_qty_idx] if 0 <= ov_qty_idx < len(r) else ""
-        if sync_overview and shares_val > 0 and trade_date <= dt.date.today() and not str(b_cell).strip().startswith("="):
+        if ov_qty_idx >= 0 and sync_overview and shares_val > 0 and trade_date <= dt.date.today() and not str(b_cell).strip().startswith("="):
             old_qty = float(b_cell) if str(b_cell).strip() != "" else 0.0
             delta = shares_val if side == "買入" else -shares_val
             new_qty = max(0.0, round(old_qty + delta, 6))
@@ -984,6 +988,8 @@ def handle_fill_dca(payload: dict) -> dict:
     hdr_rows = run_gsheets_json(["readonly", "read", sid, f"{qtr}!A1:Z1", "--json"])
     tr_map = resolve_header_map(hdr_rows[0] if hdr_rows else None, TW_TRADE_HEADER_SPECS)
     price_idx = tr_map["price"]
+    if price_idx < 0:
+        raise ValueError(f"《{tr_title}》欄位表頭不完整，找不到「成交股價」欄位")
     price_l = col_idx_to_letter(price_idx)
 
     check_rows = run_gsheets_json(
@@ -1032,6 +1038,8 @@ def handle_update_cash(payload: dict) -> dict:
     name_idx = ov_map["name"]
     val_idx = ov_map["valueTwd"]
     note_idx = ov_map["note"]
+    if name_idx < 0 or val_idx < 0:
+        raise ValueError(f"《{ov_title}》欄位表頭不完整，找不到「資產項目」或「台幣現值」欄位")
     val_l = col_idx_to_letter(val_idx)
     note_l = col_idx_to_letter(note_idx)
 
@@ -1101,6 +1109,8 @@ def handle_update_initial_cost(payload: dict) -> dict:
     hdr = ov_rows[0] if ov_rows else []
     ov_map = resolve_header_map(hdr, OVERVIEW_HEADER_SPECS)
     name_idx = ov_map["name"]
+    if name_idx < 0:
+        raise ValueError(f"《{ov_title}》欄位表頭不完整，找不到「資產項目」欄位")
 
     qty_col = find_header_col_explicit(hdr, OVERVIEW_HEADER_SPECS[0]["aliases"])
     cost_col = find_header_col_explicit(hdr, OVERVIEW_HEADER_SPECS[1]["aliases"])
