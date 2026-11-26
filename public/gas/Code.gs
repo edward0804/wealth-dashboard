@@ -111,11 +111,16 @@ function resolveHeaderMap_(headerRow, specs) {
     }
   }
 
-  // Pass 3: deterministic fallbacks for headers missing or unrecognized
+  // Pass 3: non-colliding deterministic fallbacks for headers missing or unrecognized
   for (let sIdx = 0; sIdx < specs.length; sIdx++) {
     const sp = specs[sIdx];
     if (map[sp.key] === undefined) {
-      map[sp.key] = sp.fallback;
+      if (sp.fallback >= 0 && !usedCols[sp.fallback]) {
+        map[sp.key] = sp.fallback;
+        usedCols[sp.fallback] = true;
+      } else {
+        map[sp.key] = -1;
+      }
     }
   }
   return map;
@@ -152,14 +157,15 @@ const US_TRADE_HEADER_SPECS_ = [
   { key: "amount", aliases: ["金額(USD)", "金額", "總額", "Amount", "Total"], antiAliases: [], fallback: 4 },
   { key: "price", aliases: ["成交股價(USD)", "成交股價", "股價", "價格", "單價", "Price"], antiAliases: [], fallback: 5 },
   { key: "shares", aliases: ["股數", "數量", "Shares", "Qty"], antiAliases: [], fallback: 6 },
-  { key: "note", aliases: ["備註", "說明", "Note", "Memo"], antiAliases: [], fallback: -1 }
+  { key: "note", aliases: ["備註", "說明", "Note", "Memo"], antiAliases: [], fallback: 7 },
+  { key: "fxRate", aliases: ["匯率", "參考匯率", "美金匯率", "FX", "USDTWD"], antiAliases: [], fallback: 8 }
 ];
 
 const HISTORY_HEADER_SPECS_ = [
   { key: "date", aliases: ["日期", "Date"], antiAliases: [], fallback: 0 },
-  { key: "tw", aliases: ["台股部位", "台股", "TW"], antiAliases: [], fallback: 1 },
-  { key: "us", aliases: ["美股部位", "美股", "US"], antiAliases: [], fallback: 2 },
-  { key: "total", aliases: ["總資產", "總淨值", "淨值", "當前總資產", "Total"], antiAliases: [], fallback: 3 }
+  { key: "tw", aliases: ["台股資產", "台股部位", "台股市值", "台股淨值", "台股", "TW"], antiAliases: [], fallback: 1 },
+  { key: "us", aliases: ["美股資產", "美股部位", "美股市值", "美股淨值", "美股", "US"], antiAliases: [], fallback: 2 },
+  { key: "total", aliases: ["總資產", "總淨值", "淨值總額", "淨值", "當前總資產", "總值", "Total"], antiAliases: [], fallback: 3 }
 ];
 
 const RSU_HEADER_SPECS_ = [
@@ -208,6 +214,11 @@ function onOpen() {
     .addToUi();
 }
 
+const TICKER_PATTERN_ = /^[A-Z0-9.:_-]{1,24}$/;
+const EMAIL_PATTERN_ = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MODAL_NONCE_TTL_SECONDS_ = 21600;
+const EMAIL_RATE_LIMIT_MAX_PER_HOUR_ = 5;
+
 function escapeHtml_(val) {
   return String(val === null || val === undefined ? "" : val)
     .replace(/&/g, "&amp;")
@@ -215,6 +226,58 @@ function escapeHtml_(val) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function safeJsonParse_(raw, fallback) {
+  if (raw === null || raw === undefined || raw === "") return fallback;
+  try {
+    return JSON.parse(String(raw));
+  } catch (err) {
+    if (typeof Logger !== "undefined" && Logger && typeof Logger.log === "function") {
+      Logger.log("safeJsonParse_ failed: " + (err && err.message ? err.message : String(err)));
+    }
+    return fallback;
+  }
+}
+
+function sanitizeSheetText_(val) {
+  const raw = String(val === null || val === undefined ? "" : val);
+  const stripped = raw.replace(/^[\s\uFEFF]+/, "");
+  if (!stripped) return "";
+  if (/^[\t\r]/.test(raw) || /^[=+\-@]/.test(stripped)) {
+    return "'" + raw.trim();
+  }
+  return raw.trim();
+}
+
+function validateTicker_(ticker) {
+  const t = String(ticker || "").trim().toUpperCase();
+  if (!t || !TICKER_PATTERN_.test(t)) {
+    throw new Error("股票代碼格式不正確（僅允許大寫英數字與 . : _ -，最多 24 字元）");
+  }
+  return t;
+}
+
+function validateEmailStrict_(rawEmail) {
+  const raw = String(rawEmail === null || rawEmail === undefined ? "" : rawEmail);
+  if (/[\r\n]/.test(raw)) {
+    throw new Error("收件 Email 不可包含換行字元");
+  }
+  const email = raw.trim();
+  if (!email || !EMAIL_PATTERN_.test(email)) {
+    throw new Error("請輸入有效的收件 Email 信箱");
+  }
+  return email;
+}
+
+function withScriptLock_(fn) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(15000);
+  try {
+    return fn();
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 function constantTimeEqual_(a, b) {
@@ -238,27 +301,49 @@ function getOrCreatePwaToken_(forceRotate) {
   return tok;
 }
 
-function resetPwaTokenFromSheetMenu() {
-  if (!SpreadsheetApp.getActiveSpreadsheet()) {
-    throw new Error("僅限從試算表內部選單重設金鑰");
+function issueModalNonce_() {
+  const nonce = "MN1_" + (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, "");
+  CacheService.getScriptCache().put("GAS_MODAL_NONCE:" + nonce, "1", MODAL_NONCE_TTL_SECONDS_);
+  return nonce;
+}
+
+function isValidModalNonce_(token) {
+  const tok = String(token || "").trim();
+  if (tok.indexOf("MN1_") !== 0 || tok.length < 36) return false;
+  const cached = CacheService.getScriptCache().get("GAS_MODAL_NONCE:" + tok);
+  return cached === "1";
+}
+
+function checkAndIncrementEmailRateLimit_() {
+  const cache = CacheService.getScriptCache();
+  const bucket = Utilities.formatDate(new Date(), "UTC", "yyyyMMddHH");
+  const key = "REPORT_EMAIL_RATE:" + bucket;
+  const parsed = Number(cache.get(key) || 0);
+  const count = isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : 0;
+  if (count >= EMAIL_RATE_LIMIT_MAX_PER_HOUR_) {
+    throw new Error("寄信頻率超過每小時上限（最多 " + EMAIL_RATE_LIMIT_MAX_PER_HOUR_ + " 封），請稍後再試");
+  }
+  cache.put(key, String(count + 1), 3600);
+}
+
+function resetPwaTokenFromSheetMenu(modalNonce) {
+  if (!isValidModalNonce_(modalNonce)) {
+    throw new Error("UNAUTHORIZED_MODAL_SESSION");
   }
   return { ok: true, token: getOrCreatePwaToken_(true) };
 }
 
 function verifyAccess_(clientToken) {
-  // 1. Inside container-bound Google Sheets modal / custom menu -> always authorized
-  if (SpreadsheetApp.getActiveSpreadsheet()) return true;
+  const tok = String(clientToken || "").trim();
+  if (!tok) {
+    throw new Error("UNAUTHORIZED_PWA_TOKEN: 請先輸入有效的 iPhone App 專屬配對碼");
+  }
+  // 1. Short-lived server-issued modal session nonce (injected only by Google Sheet UI menus)
+  if (isValidModalNonce_(tok)) return true;
 
-  // 2. If owner email matches active user email -> authorized
-  try {
-    const activeEmail = Session.getActiveUser().getEmail();
-    const effEmail = Session.getEffectiveUser().getEmail();
-    if (activeEmail && effEmail && activeEmail === effEmail) return true;
-  } catch (_) {}
-
-  // 3. Check 256-bit PWA_API_TOKEN (fail-closed: auto-provision token if none exists)
+  // 2. Check 256-bit PWA_API_TOKEN (fail-closed: auto-provision token if none exists)
   const savedToken = getOrCreatePwaToken_(false);
-  if (constantTimeEqual_(String(clientToken || ""), savedToken)) return true;
+  if (constantTimeEqual_(tok, savedToken)) return true;
 
   throw new Error("UNAUTHORIZED_PWA_TOKEN: 請先輸入有效的 iPhone App 專屬配對碼");
 }
@@ -298,8 +383,10 @@ function sp_getSavedExecUrl_() {
   );
 }
 
-function saveExecUrlFromMenu(urlStr) {
-  if (!SpreadsheetApp.getActiveSpreadsheet()) return;
+function saveExecUrlFromMenu(urlStr, modalNonce) {
+  if (!isValidModalNonce_(modalNonce)) {
+    throw new Error("UNAUTHORIZED_MODAL_SESSION");
+  }
   const u = normalizeAppsScriptExecUrl_(urlStr);
   if (isValidAppsScriptExecUrl_(u)) {
     const sp = PropertiesService.getScriptProperties();
@@ -308,8 +395,10 @@ function saveExecUrlFromMenu(urlStr) {
   }
 }
 
-function clearSavedExecUrlFromMenu() {
-  if (!SpreadsheetApp.getActiveSpreadsheet()) return;
+function clearSavedExecUrlFromMenu(modalNonce) {
+  if (!isValidModalNonce_(modalNonce)) {
+    throw new Error("UNAUTHORIZED_MODAL_SESSION");
+  }
   const sp = PropertiesService.getScriptProperties();
   sp.deleteProperty("CONFIRMED_EXEC_URL");
   sp.deleteProperty("SAVED_EXEC_URL");
@@ -317,6 +406,7 @@ function clearSavedExecUrlFromMenu() {
 
 function openPwaPairingDialog() {
   getTargetSpreadsheet_();
+  const modalNonce = issueModalNonce_();
   const token = getOrCreatePwaToken_(false);
   const sp = PropertiesService.getScriptProperties();
   const confirmedUrl = sp_getConfirmedExecUrl_();
@@ -385,6 +475,7 @@ function openPwaPairingDialog() {
       "</div>" +
     "</div>" +
     "<script>" +
+      "var modalNonce=" + JSON.stringify(modalNonce).replace(/</g, "\\u003c") + ";" +
       "var lastSavedExec=" + JSON.stringify(detectedUrl).replace(/</g, "\\u003c") + ";" +
       "var probeCandidates=" + JSON.stringify(probeCandidates).replace(/</g, "\\u003c") + ";" +
       "var probeSeq=0;" +
@@ -452,7 +543,7 @@ function openPwaPairingDialog() {
         "var t=document.getElementById('tokInp').value.trim();" +
         "if(!u){document.getElementById('pairCodeBox').value='請先從 Apps Script「部署 → 管理部署作業」複製結尾為 /exec 的網址貼到上方第 1 欄';setProbeStatus('');return;}" +
         "if(u.slice(-4)==='/dev'){document.getElementById('pairCodeBox').value='⚠️ 上方網址結尾是 /dev（測試網址，手機無法連線）！請改貼「部署 → 管理部署作業」中結尾為 /exec 的正式網址';setProbeStatus('');return;}" +
-        "if(isValidExec(u)&&u!==lastSavedExec){lastSavedExec=u;google.script.run.saveExecUrlFromMenu(u);}" +
+        "if(isValidExec(u)&&u!==lastSavedExec){lastSavedExec=u;google.script.run.saveExecUrlFromMenu(u,modalNonce);}" +
         "var raw=JSON.stringify({u:u,t:t});" +
         "document.getElementById('pairCodeBox').value='WDB1:'+btoa(unescape(encodeURIComponent(raw)));" +
         "if(isValidExec(u))probeActiveInput(u);" +
@@ -461,7 +552,7 @@ function openPwaPairingDialog() {
         "probeSeq++;" +
         "lastSavedExec='';" +
         "document.getElementById('execUrlInp').value='';" +
-        "google.script.run.clearSavedExecUrlFromMenu();" +
+        "google.script.run.clearSavedExecUrlFromMenu(modalNonce);" +
         "rebuildCode();" +
         "setProbeStatus('ℹ️ 已清除記住的網址。請從「部署 → 管理部署作業」複製最新 /exec 網址貼到上方第 1 欄。','#f8fafc','#cbd5e1','#475569');" +
       "}" +
@@ -485,7 +576,7 @@ function openPwaPairingDialog() {
       "}" +
       "function rotateTok(){" +
         "if(!confirm('確定要重設金鑰嗎？重設後原先已連線的手機需重新貼上新配對碼。'))return;" +
-        "google.script.run.withSuccessHandler(function(r){document.getElementById('tokInp').value=r.token;rebuildCode();}).resetPwaTokenFromSheetMenu();" +
+        "google.script.run.withSuccessHandler(function(r){document.getElementById('tokInp').value=r.token;rebuildCode();}).resetPwaTokenFromSheetMenu(modalNonce);" +
       "}" +
       "rebuildCode();" +
       "probeCandidatesOnOpen();" +
@@ -548,17 +639,24 @@ function getTargetSpreadsheet_() {
 
 function openDashboardModal() {
   getTargetSpreadsheet_();
-  const html = HtmlService.createHtmlOutputFromFile("Index")
+  const modalNonce = issueModalNonce_();
+  const nonceTag = "<script>window.__GAS_MODAL_NONCE__=" + JSON.stringify(modalNonce).replace(/</g, "\\u003c") + ";</script>";
+  const rawHtml = HtmlService.createHtmlOutputFromFile("Index").getContent();
+  const injectedHtml = /<\/head>/i.test(rawHtml)
+    ? rawHtml.replace(/<\/head>/i, function (m) { return nonceTag + m; })
+    : (nonceTag + rawHtml);
+  const html = HtmlService.createHtmlOutput(injectedHtml)
     .setWidth(1600)
     .setHeight(900);
   SpreadsheetApp.getUi().showModalDialog(html, "Duby Wealth Dashboard");
 }
 
 function doGet() {
-  return HtmlService.createHtmlOutputFromFile("Index")
-    .setTitle("Duby Wealth Dashboard")
-    .addMetaTag("viewport", "width=device-width, initial-scale=1")
-    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+  return jsonOutput_({
+    ok: false,
+    error: "API_ONLY",
+    message: "此 Apps Script 端點僅供已配對 PWA 透過 POST API 連線，請從前端 App 網址或 Google Sheet 上方選單開啟儀表板。"
+  });
 }
 
 function ensureBenchmarkCacheSheet_(ss) {
@@ -717,8 +815,8 @@ function getPortfolioPayload(clientToken) {
     spreadsheetUrl: ss.getUrl(),
     updatedAt: Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "Asia/Taipei", "yyyy-MM-dd HH:mm:ss"),
     writeEnabled: true,
-    customCosts: savedCosts ? JSON.parse(savedCosts) : null,
-    rebalanceTargets: savedReb ? JSON.parse(savedReb) : null,
+    customCosts: safeJsonParse_(savedCosts, null),
+    rebalanceTargets: safeJsonParse_(savedReb, null),
     monthlyReportConfig: getMonthlyReportConfig_(),
     overviewFormulas: getOverviewFormulas_(ss),
     sheets: sheets
@@ -744,14 +842,14 @@ function saveRebalanceTargets(targetsObj, clientToken) {
 function submitTrade(payload, clientToken) {
   const tok = clientToken || (payload && payload._token);
   verifyAccess_(tok);
-  const ss = getTargetSpreadsheet_();
   const market = String(payload.market || "TW").toUpperCase();
   const side = (payload.side === "賣出") ? "賣出" : "買入";
-  const tradeType = String(payload.tradeType || "一次買入").trim();
+  const tradeType = sanitizeSheetText_(payload.tradeType || "一次買入") || "一次買入";
   let ticker = String(payload.ticker || "").trim().toUpperCase();
   if (!ticker) throw new Error("請輸入股票代碼");
   if (market === "TW" && ticker.indexOf("TPE:") !== 0) ticker = "TPE:" + ticker;
-  if (market === "US") ticker = ticker.replace(/^NASDAQ:|^NYSE:|^NYSEARCA:/, "");
+  if (market === "US") ticker = ticker.replace(/^NASDAQ:|^NYSE:|^NYSEARCA:|^BATS:/, "");
+  ticker = validateTicker_(ticker);
 
   const dateParts = String(payload.date || "").trim().replace(/-/g, "/").split("/");
   if (dateParts.length !== 3) {
@@ -778,230 +876,251 @@ function submitTrade(payload, clientToken) {
   const priceVal = rawPx !== "" ? Number(rawPx) : null;
   const sharesVal = rawSh !== "" ? Number(rawSh) : 0;
   const feeVal = rawFee !== "" ? Number(rawFee) : (market === "TW" ? 1 : 0);
-  if (priceVal !== null && !isFinite(priceVal)) throw new Error("成交股價格式不正確");
-  if (!isFinite(sharesVal)) throw new Error("成交股數格式不正確");
+  if (priceVal !== null && (!isFinite(priceVal) || priceVal < 0)) throw new Error("成交股價格式不正確");
+  if (!isFinite(sharesVal) || sharesVal < 0) throw new Error("成交股數格式不正確");
   if (!isFinite(feeVal) || feeVal < 0) throw new Error("手續費不可為負數");
-  const note = String(payload.note || "").trim();
+  const note = sanitizeSheetText_(payload.note || "");
 
-  let tradeSheetName = market === "TW" ? "台股交易明細" : "美股交易明細";
-  let tradeColMap;
-  if (market === "TW") {
-    const sh = resolveSheetByRole_(ss, "twTrades");
-    if (!sh) throw new Error("找不到《台股交易明細》工作表");
-    if (typeof sh.getName === "function") tradeSheetName = sh.getName();
-    tradeColMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 9), TW_TRADE_HEADER_SPECS_);
-    const nextRow = findNextAppendRow_(sh, tradeColMap.date);
-    const isPendingDca = tradeType === "定期定額" && priceVal === null;
-    if (isPendingDca) {
-      if (rawAmt === "" || !isFinite(Number(rawAmt)) || Number(rawAmt) <= 0) {
-        throw new Error("台股定期定額預填待補價時，請填寫大於 0 的預計扣款金額");
+  return withScriptLock_(function () {
+    const ss = getTargetSpreadsheet_();
+    let tradeSheetName = market === "TW" ? "台股交易明細" : "美股交易明細";
+    let tradeColMap;
+    if (market === "TW") {
+      const sh = resolveSheetByRole_(ss, "twTrades");
+      if (!sh) throw new Error("找不到《台股交易明細》工作表");
+      if (typeof sh.getName === "function") tradeSheetName = sh.getName();
+      tradeColMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 9), TW_TRADE_HEADER_SPECS_);
+      const nextRow = findNextAppendRow_(sh, tradeColMap.date);
+      const isPendingDca = tradeType === "定期定額" && priceVal === null;
+      if (isPendingDca) {
+        if (rawAmt === "" || !isFinite(Number(rawAmt)) || Number(rawAmt) <= 0) {
+          throw new Error("台股定期定額預填待補價時，請填寫大於 0 的預計扣款金額");
+        }
+      } else if (priceVal === null || priceVal <= 0 || sharesVal <= 0) {
+        throw new Error("請填寫大於 0 的成交價格與成交股數");
       }
-    } else if (priceVal === null || priceVal <= 0 || sharesVal <= 0) {
-      throw new Error("請填寫大於 0 的成交價格與成交股數");
-    }
-    const amt = rawAmt !== "" ? Number(rawAmt) : Math.round(priceVal * sharesVal + (side === "買入" ? feeVal : -feeVal));
-    if (!isFinite(amt) || amt < 0) throw new Error("成交／扣款總金額不正確");
-    const useFormula = Boolean(payload.useDcaFormula) || isPendingDca;
-    const pxLetter = colIdxToLetter_(tradeColMap.price);
-    const amtLetter = colIdxToLetter_(tradeColMap.amount);
-    const sharesCell = (tradeType === "定期定額" && useFormula)
-      ? "=IF(" + pxLetter + nextRow + " = 0, 0, FLOOR(" + amtLetter + nextRow + "/" + pxLetter + nextRow + "))"
-      : sharesVal;
-    writeRowByColMap_(sh, nextRow, [
-      { colIdx: tradeColMap.date, value: dateStr },
-      { colIdx: tradeColMap.side, value: side },
-      { colIdx: tradeColMap.kind, value: tradeType },
-      { colIdx: tradeColMap.ticker, value: ticker },
-      { colIdx: tradeColMap.amount, value: amt },
-      { colIdx: tradeColMap.price, value: priceVal === null ? "" : priceVal },
-      { colIdx: tradeColMap.shares, value: sharesCell },
-      { colIdx: tradeColMap.fee, value: feeVal },
-      { colIdx: tradeColMap.note, value: note }
-    ]);
-  } else {
-    const sh = resolveSheetByRole_(ss, "usTrades");
-    if (!sh) throw new Error("找不到《美股交易明細》工作表");
-    if (typeof sh.getName === "function") tradeSheetName = sh.getName();
-    tradeColMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 8), US_TRADE_HEADER_SPECS_);
-    const isDividend = tradeType === "股利";
-    if (!isDividend && (priceVal === null || priceVal <= 0)) {
-      throw new Error("美股買賣請填寫大於 0 的成交股價 (USD)");
-    }
-    if (sharesVal <= 0) throw new Error("請填寫大於 0 的成交股數");
-    const nextRow = findNextAppendRow_(sh, tradeColMap.date);
-    const amt = rawAmt !== "" ? Number(rawAmt) : (priceVal ? Number((priceVal * sharesVal).toFixed(2)) : "");
-    const pxCell = (priceVal === null || (isDividend && priceVal === 0)) ? "" : priceVal;
-    const usPairs = [
-      { colIdx: tradeColMap.date, value: dateStr },
-      { colIdx: tradeColMap.side, value: side },
-      { colIdx: tradeColMap.kind, value: tradeType },
-      { colIdx: tradeColMap.ticker, value: ticker },
-      { colIdx: tradeColMap.amount, value: amt },
-      { colIdx: tradeColMap.price, value: pxCell },
-      { colIdx: tradeColMap.shares, value: sharesVal }
-    ];
-    if (tradeColMap.note >= 0 && note !== "") {
-      usPairs.push({ colIdx: tradeColMap.note, value: note });
-    }
-    writeRowByColMap_(sh, nextRow, usPairs);
-  }
-
-  // Dynamic header-aware check in the Financial Overview sheet
-  const ov = resolveSheetByRole_(ss, "overview");
-  if (ov) {
-    const ovFormulas = getOverviewFormulas_(ss);
-    const ovMap = resolveHeaderMap_(ovFormulas[0] || [], OVERVIEW_HEADER_SPECS_);
-    let matchedIdx = null;
-    for (let i = 1; i < ovFormulas.length; i++) {
-      const rTicker = extractRowTicker_(ovFormulas[i], ovMap);
-      const rTitle = String(ovFormulas[i][ovMap.name] || "").trim().toUpperCase();
-      if (rTicker === ticker || rTitle === ticker || rTitle === ticker.replace("TPE:", "")) {
-        matchedIdx = i;
-        break;
+      const amt = rawAmt !== "" ? Number(rawAmt) : Math.round(priceVal * sharesVal + (side === "買入" ? feeVal : -feeVal));
+      if (!isFinite(amt) || amt < 0) throw new Error("成交／扣款總金額不正確");
+      const useFormula = Boolean(payload.useDcaFormula) || isPendingDca;
+      const pxLetter = colIdxToLetter_(tradeColMap.price);
+      const amtLetter = colIdxToLetter_(tradeColMap.amount);
+      const sharesCell = (tradeType === "定期定額" && useFormula)
+        ? "=IF(" + pxLetter + nextRow + " = 0, 0, FLOOR(" + amtLetter + nextRow + "/" + pxLetter + nextRow + "))"
+        : sharesVal;
+      writeRowByColMap_(sh, nextRow, [
+        { colIdx: tradeColMap.date, value: dateStr },
+        { colIdx: tradeColMap.side, value: side },
+        { colIdx: tradeColMap.kind, value: tradeType },
+        { colIdx: tradeColMap.ticker, value: ticker },
+        { colIdx: tradeColMap.amount, value: amt },
+        { colIdx: tradeColMap.price, value: priceVal === null ? "" : priceVal },
+        { colIdx: tradeColMap.shares, value: sharesCell },
+        { colIdx: tradeColMap.fee, value: feeVal },
+        { colIdx: tradeColMap.note, value: note }
+      ]);
+    } else {
+      const sh = resolveSheetByRole_(ss, "usTrades");
+      if (!sh) throw new Error("找不到《美股交易明細》工作表");
+      if (typeof sh.getName === "function") tradeSheetName = sh.getName();
+      tradeColMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 9), US_TRADE_HEADER_SPECS_);
+      const isDividend = tradeType === "股利";
+      if (!isDividend && (priceVal === null || priceVal <= 0)) {
+        throw new Error("美股買賣請填寫大於 0 的成交股價 (USD)");
       }
+      if (sharesVal <= 0) throw new Error("請填寫大於 0 的成交股數");
+      const nextRow = findNextAppendRow_(sh, tradeColMap.date);
+      const amt = rawAmt !== "" ? Number(rawAmt) : (priceVal ? Number((priceVal * sharesVal).toFixed(2)) : "");
+      if (amt !== "" && (!isFinite(amt) || amt < 0)) throw new Error("美股成交總金額不正確");
+      const pxCell = (priceVal === null || (isDividend && priceVal === 0)) ? "" : priceVal;
+      const usPairs = [
+        { colIdx: tradeColMap.date, value: dateStr },
+        { colIdx: tradeColMap.side, value: side },
+        { colIdx: tradeColMap.kind, value: tradeType },
+        { colIdx: tradeColMap.ticker, value: ticker },
+        { colIdx: tradeColMap.amount, value: amt },
+        { colIdx: tradeColMap.price, value: pxCell },
+        { colIdx: tradeColMap.shares, value: sharesVal }
+      ];
+      if (tradeColMap.note >= 0 && note !== "") {
+        usPairs.push({ colIdx: tradeColMap.note, value: note });
+      }
+      writeRowByColMap_(sh, nextRow, usPairs);
     }
 
-    if (matchedIdx !== null) {
-      const qtyCell = String(ovFormulas[matchedIdx][ovMap.qty] || "").trim();
-      if (payload.syncOverviewStatic !== false && sharesVal > 0 && dObj <= new Date() && qtyCell.indexOf("=") !== 0) {
-        const oldQty = Number(qtyCell || 0);
-        const newQty = Math.max(0, Number((oldQty + (side === "買入" ? sharesVal : -sharesVal)).toFixed(6)));
-        ov.getRange(matchedIdx + 1, ovMap.qty + 1).setValue(newQty);
-      }
-    } else if (side === "買入" && payload.addToOverview !== false) {
-      const valColLetter = colIdxToLetter_(ovMap.valueTwd);
-      const qtyColLetter = colIdxToLetter_(ovMap.qty);
-      const pxColLetter = colIdxToLetter_(ovMap.unitPrice);
-      const pctColLetter = colIdxToLetter_(ovMap.weightPct);
-      const sumRe = new RegExp("SUM\\(\\s*" + valColLetter + "(\\d+)\\s*:\\s*" + valColLetter + "(\\d+)\\s*\\)", "i");
-
-      let twSumRow = null, usSumRow = null, totalRow = null, levRow = null;
-      let twRange = null, usRange = null;
+    // Dynamic header-aware check in the Financial Overview sheet
+    const ov = resolveSheetByRole_(ss, "overview");
+    if (ov) {
+      const ovFormulas = getOverviewFormulas_(ss);
+      const ovMap = resolveHeaderMap_(ovFormulas[0] || [], OVERVIEW_HEADER_SPECS_);
+      let matchedIdx = null;
       for (let i = 1; i < ovFormulas.length; i++) {
-        const title = String(ovFormulas[i][ovMap.name] || "").trim();
-        const valCell = String(ovFormulas[i][ovMap.valueTwd] || "");
-        const mSum = valCell.match(sumRe);
-        if (title === "台股部位資產" && mSum) { twSumRow = i + 1; twRange = [Number(mSum[1]), Number(mSum[2])]; }
-        else if (title === "美股部位資產" && mSum) { usSumRow = i + 1; usRange = [Number(mSum[1]), Number(mSum[2])]; }
-        else if (title === "當前總資產") { totalRow = i + 1; }
-        else if (title === "資產槓桿比") { levRow = i + 1; }
+        const rTicker = extractRowTicker_(ovFormulas[i], ovMap);
+        const rTitle = String(ovFormulas[i][ovMap.name] || "").trim().toUpperCase();
+        if (rTicker === ticker || rTitle === ticker || rTitle === ticker.replace("TPE:", "")) {
+          matchedIdx = i;
+          break;
+        }
       }
 
-      if (twRange && usRange && totalRow) {
-        const afterRow = market === "TW" ? twRange[1] : usRange[1];
-        const newRow = afterRow + 1;
-        ov.insertRowAfter(afterRow);
+      if (matchedIdx !== null) {
+        const qtyCell = String(ovFormulas[matchedIdx][ovMap.qty] || "").trim();
+        if (payload.syncOverviewStatic !== false && sharesVal > 0 && dObj <= new Date() && qtyCell.indexOf("=") !== 0) {
+          const oldQty = Number(qtyCell || 0);
+          const newQty = Math.max(0, Number((oldQty + (side === "買入" ? sharesVal : -sharesVal)).toFixed(6)));
+          ov.getRange(matchedIdx + 1, ovMap.qty + 1).setValue(newQty);
+        }
+      } else if (side === "買入" && payload.addToOverview !== false) {
+        const valColLetter = colIdxToLetter_(ovMap.valueTwd);
+        const qtyColLetter = colIdxToLetter_(ovMap.qty);
+        const pxColLetter = colIdxToLetter_(ovMap.unitPrice);
+        const pctColLetter = ovMap.weightPct >= 0 ? colIdxToLetter_(ovMap.weightPct) : "";
+        const sumRe = new RegExp("SUM\\(\\s*" + valColLetter + "(\\d+)\\s*:\\s*" + valColLetter + "(\\d+)\\s*\\)", "i");
 
-        const newTwEnd = market === "TW" ? twRange[1] + 1 : twRange[1];
-        const newUsStart = market === "TW" ? usRange[0] + 1 : usRange[0];
-        const newUsEnd = usRange[1] + 1;
-        const twSumRowAfter = twSumRow > afterRow ? twSumRow + 1 : twSumRow;
-        const usSumRowAfter = usSumRow > afterRow ? usSumRow + 1 : usSumRow;
-        const totalRowAfter = totalRow > afterRow ? totalRow + 1 : totalRow;
-        const levRowAfter = (levRow && levRow > afterRow) ? levRow + 1 : levRow;
-        const cleanName = String(payload.displayName || "").trim() || (market === "TW" ? ticker.replace("TPE:", "") : ticker);
+        let twSumRow = null, usSumRow = null, totalRow = null, levRow = null;
+        let twRange = null, usRange = null;
+        for (let i = 1; i < ovFormulas.length; i++) {
+          const title = String(ovFormulas[i][ovMap.name] || "").trim();
+          const valCell = String(ovFormulas[i][ovMap.valueTwd] || "");
+          const mSum = valCell.match(sumRe);
+          if (title === "台股部位資產" && mSum) { twSumRow = i + 1; twRange = [Number(mSum[1]), Number(mSum[2])]; }
+          else if (title === "美股部位資產" && mSum) { usSumRow = i + 1; usRange = [Number(mSum[1]), Number(mSum[2])]; }
+          else if (title === "當前總資產") { totalRow = i + 1; }
+          else if (title === "資產槓桿比") { levRow = i + 1; }
+        }
 
-        const sheetRef = "'" + tradeSheetName.replace(/'/g, "''") + "'";
-        const tDateL = colIdxToLetter_(tradeColMap.date);
-        const tSideL = colIdxToLetter_(tradeColMap.side);
-        const tTickL = colIdxToLetter_(tradeColMap.ticker);
-        const tShL = colIdxToLetter_(tradeColMap.shares);
-        const bForm = "=SUMIFS(" + sheetRef + "!$" + tShL + ":$" + tShL + ", " + sheetRef + "!$" + tDateL + ":$" + tDateL + ", \"<=\"&TODAY(), " + sheetRef + "!$" + tTickL + ":$" + tTickL + ", \"" + ticker + "\", " + sheetRef + "!$" + tSideL + ":$" + tSideL + ", \"買入\") - SUMIFS(" + sheetRef + "!$" + tShL + ":$" + tShL + ", " + sheetRef + "!$" + tDateL + ":$" + tDateL + ", \"<=\"&TODAY(), " + sheetRef + "!$" + tTickL + ":$" + tTickL + ", \"" + ticker + "\", " + sheetRef + "!$" + tSideL + ":$" + tSideL + ", \"賣出\")";
-        const cForm = "=GOOGLEFINANCE(\"" + ticker + "\", \"price\")";
-        const dForm = market === "TW"
-          ? "=FLOOR(" + qtyColLetter + newRow + " * " + pxColLetter + newRow + ")"
-          : "=ROUND(" + qtyColLetter + newRow + " * " + pxColLetter + newRow + " * GOOGLEFINANCE(\"CURRENCY:USDTWD\"))";
-        const eForm = "=ROUND(" + valColLetter + newRow + "/" + valColLetter + "$" + totalRowAfter + "*100,2)";
-        const noteStr = market === "TW" ? ("以當日" + ticker + "股價計") : ("以當日" + ticker + "股價及匯率計");
+        if (twRange && usRange && totalRow) {
+          const afterRow = market === "TW" ? twRange[1] : usRange[1];
+          const newRow = afterRow + 1;
+          ov.insertRowAfter(afterRow);
 
-        writeRowByColMap_(ov, newRow, [
-          { colIdx: ovMap.name, value: cleanName },
-          { colIdx: ovMap.qty, value: bForm },
-          { colIdx: ovMap.unitPrice, value: cForm },
-          { colIdx: ovMap.valueTwd, value: dForm },
-          { colIdx: ovMap.weightPct, value: eForm },
-          { colIdx: ovMap.note, value: noteStr }
-        ]);
-        ov.getRange(twSumRowAfter, ovMap.valueTwd + 1).setFormula("=SUM(" + valColLetter + twRange[0] + ":" + valColLetter + newTwEnd + ")");
-        ov.getRange(usSumRowAfter, ovMap.valueTwd + 1).setFormula("=SUM(" + valColLetter + newUsStart + ":" + valColLetter + newUsEnd + ")");
-        ov.getRange(totalRowAfter, ovMap.valueTwd + 1).setFormula("=SUM(" + valColLetter + "2:" + valColLetter + newUsEnd + ")");
-        ov.getRange(totalRowAfter, ovMap.weightPct + 1).setFormula("=SUM(" + pctColLetter + "2:" + pctColLetter + newUsEnd + ")");
+          const newTwStart = market === "TW" ? twRange[0] : (twRange[0] > afterRow ? twRange[0] + 1 : twRange[0]);
+          const newTwEnd = market === "TW" ? twRange[1] + 1 : (twRange[1] > afterRow ? twRange[1] + 1 : twRange[1]);
+          const newUsStart = market === "US" ? usRange[0] : (usRange[0] > afterRow ? usRange[0] + 1 : usRange[0]);
+          const newUsEnd = market === "US" ? usRange[1] + 1 : (usRange[1] > afterRow ? usRange[1] + 1 : usRange[1]);
+          const totalEndRow = Math.max(newTwEnd, newUsEnd);
+          const twSumRowAfter = twSumRow > afterRow ? twSumRow + 1 : twSumRow;
+          const usSumRowAfter = usSumRow > afterRow ? usSumRow + 1 : usSumRow;
+          const totalRowAfter = totalRow > afterRow ? totalRow + 1 : totalRow;
+          const levRowAfter = (levRow && levRow > afterRow) ? levRow + 1 : levRow;
+          const cleanName = sanitizeSheetText_(payload.displayName || "") || (market === "TW" ? ticker.replace("TPE:", "") : ticker);
 
-        if (payload.isLeveraged2x && levRowAfter) {
-          const curLev = ov.getRange(levRowAfter, ovMap.qty + 1).getFormula();
-          if (curLev) {
-            ov.getRange(levRowAfter, ovMap.qty + 1).setFormula(curLev.replace(/\)\s*\//, " + " + valColLetter + newRow + ") /"));
+          const sheetRef = "'" + tradeSheetName.replace(/'/g, "''") + "'";
+          const tDateL = colIdxToLetter_(tradeColMap.date);
+          const tSideL = colIdxToLetter_(tradeColMap.side);
+          const tTickL = colIdxToLetter_(tradeColMap.ticker);
+          const tShL = colIdxToLetter_(tradeColMap.shares);
+          const bForm = "=SUMIFS(" + sheetRef + "!$" + tShL + ":$" + tShL + ", " + sheetRef + "!$" + tDateL + ":$" + tDateL + ", \"<=\"&TODAY(), " + sheetRef + "!$" + tTickL + ":$" + tTickL + ", \"" + ticker + "\", " + sheetRef + "!$" + tSideL + ":$" + tSideL + ", \"買入\") - SUMIFS(" + sheetRef + "!$" + tShL + ":$" + tShL + ", " + sheetRef + "!$" + tDateL + ":$" + tDateL + ", \"<=\"&TODAY(), " + sheetRef + "!$" + tTickL + ":$" + tTickL + ", \"" + ticker + "\", " + sheetRef + "!$" + tSideL + ":$" + tSideL + ", \"賣出\")";
+          const cForm = "=GOOGLEFINANCE(\"" + ticker + "\", \"price\")";
+          const dForm = market === "TW"
+            ? "=FLOOR(" + qtyColLetter + newRow + " * " + pxColLetter + newRow + ")"
+            : "=ROUND(" + qtyColLetter + newRow + " * " + pxColLetter + newRow + " * GOOGLEFINANCE(\"CURRENCY:USDTWD\"))";
+          const eForm = "=ROUND(" + valColLetter + newRow + "/" + valColLetter + "$" + totalRowAfter + "*100,2)";
+          const noteStr = market === "TW" ? ("以當日" + ticker + "股價計") : ("以當日" + ticker + "股價及匯率計");
+
+          writeRowByColMap_(ov, newRow, [
+            { colIdx: ovMap.name, value: cleanName },
+            { colIdx: ovMap.qty, value: bForm },
+            { colIdx: ovMap.unitPrice, value: cForm },
+            { colIdx: ovMap.valueTwd, value: dForm },
+            { colIdx: ovMap.weightPct, value: eForm },
+            { colIdx: ovMap.note, value: noteStr }
+          ]);
+          ov.getRange(twSumRowAfter, ovMap.valueTwd + 1).setFormula("=SUM(" + valColLetter + newTwStart + ":" + valColLetter + newTwEnd + ")");
+          ov.getRange(usSumRowAfter, ovMap.valueTwd + 1).setFormula("=SUM(" + valColLetter + newUsStart + ":" + valColLetter + newUsEnd + ")");
+          ov.getRange(totalRowAfter, ovMap.valueTwd + 1).setFormula("=SUM(" + valColLetter + "2:" + valColLetter + totalEndRow + ")");
+          if (ovMap.weightPct >= 0 && pctColLetter) {
+            ov.getRange(totalRowAfter, ovMap.weightPct + 1).setFormula("=SUM(" + pctColLetter + "2:" + pctColLetter + totalEndRow + ")");
+          }
+
+          if (payload.isLeveraged2x && levRowAfter) {
+            const curLev = ov.getRange(levRowAfter, ovMap.qty + 1).getFormula();
+            if (curLev) {
+              ov.getRange(levRowAfter, ovMap.qty + 1).setFormula(curLev.replace(/\)\s*\//, " + " + valColLetter + newRow + ") /"));
+            }
           }
         }
       }
     }
-  }
 
-  SpreadsheetApp.flush();
-  const fresh = getPortfolioPayload(tok);
-  fresh.ok = true;
-  fresh.message = "已成功寫入 " + ticker + " " + side + "紀錄並同步試算表！";
-  return fresh;
+    SpreadsheetApp.flush();
+    const fresh = getPortfolioPayload(tok);
+    fresh.ok = true;
+    fresh.message = "已成功寫入 " + ticker + " " + side + "紀錄並同步試算表！";
+    return fresh;
+  });
 }
 
 function fillPendingDca(payload, clientToken) {
   const tok = clientToken || (payload && payload._token);
   verifyAccess_(tok);
-  const ss = getTargetSpreadsheet_();
-  const sh = resolveSheetByRole_(ss, "twTrades");
-  if (!sh) throw new Error("找不到《台股交易明細》工作表");
-  const colMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 9), TW_TRADE_HEADER_SPECS_);
-  const rowNumber = Number(payload.rowNumber);
-  const price = Number(payload.price);
-  if (rowNumber < 2 || price <= 0) throw new Error("列號或股價不正確");
-  const priceCol1 = colMap.price + 1;
-  const cur = sh.getRange(rowNumber, priceCol1).getDisplayValue();
-  if (cur !== "") throw new Error("該列已有成交價格：" + cur);
-  sh.getRange(rowNumber, priceCol1).setValue(price);
-  SpreadsheetApp.flush();
-  const fresh = getPortfolioPayload(tok);
-  fresh.ok = true;
-  fresh.message = "已回填第 " + rowNumber + " 列成交價格！";
-  return fresh;
+  const rawRow = payload && payload.rowNumber !== undefined && payload.rowNumber !== null ? String(payload.rowNumber).trim() : "";
+  const rawPrice = payload && payload.price !== undefined && payload.price !== null ? String(payload.price).trim() : "";
+  const rowNumber = rawRow === "" ? NaN : Number(rawRow);
+  const price = rawPrice === "" ? NaN : Number(rawPrice);
+  if (!Number.isInteger(rowNumber) || rowNumber < 2 || !isFinite(price) || price <= 0) {
+    throw new Error("列號或股價不正確");
+  }
+  return withScriptLock_(function () {
+    const ss = getTargetSpreadsheet_();
+    const sh = resolveSheetByRole_(ss, "twTrades");
+    if (!sh) throw new Error("找不到《台股交易明細》工作表");
+    const colMap = resolveHeaderMap_(getSheetHeaderRow_(sh, 9), TW_TRADE_HEADER_SPECS_);
+    const priceCol1 = colMap.price + 1;
+    const cur = sh.getRange(rowNumber, priceCol1).getDisplayValue();
+    if (cur !== "") throw new Error("該列已有成交價格：" + cur);
+    sh.getRange(rowNumber, priceCol1).setValue(price);
+    SpreadsheetApp.flush();
+    const fresh = getPortfolioPayload(tok);
+    fresh.ok = true;
+    fresh.message = "已回填第 " + rowNumber + " 列成交價格！";
+    return fresh;
+  });
 }
 
 function updateCashBalance(payload, clientToken) {
   const tok = clientToken || (payload && payload._token);
   verifyAccess_(tok);
-  const ss = getTargetSpreadsheet_();
-  const ov = resolveSheetByRole_(ss, "overview");
-  if (!ov) throw new Error("找不到《整體財務狀況》工作表");
-  const ovMap = resolveHeaderMap_(getSheetHeaderRow_(ov, 8), OVERVIEW_HEADER_SPECS_);
-  const accountName = String(payload.accountName || "").trim();
-  const amount = Number(payload.amount);
-  const maxR = Math.max(30, ov.getLastRow());
-  const titles = ov.getRange(1, ovMap.name + 1, maxR, 1).getDisplayValues();
-  let targetRow = null;
-  for (let i = 1; i < titles.length; i++) {
-    if (String(titles[i][0] || "").trim() === accountName) { targetRow = i + 1; break; }
+  const accountName = String((payload && payload.accountName) || "").trim();
+  if (!accountName) throw new Error("請選擇現金帳戶");
+  const rawAmount = payload && payload.amount !== undefined && payload.amount !== null ? String(payload.amount).trim() : "";
+  const amount = rawAmount === "" ? NaN : Number(rawAmount);
+  if (!isFinite(amount) || amount < 0) {
+    throw new Error("現金餘額必須為大於等於 0 的有效數字");
   }
-  if (!targetRow) throw new Error("找不到帳戶：" + accountName);
+  return withScriptLock_(function () {
+    const ss = getTargetSpreadsheet_();
+    const ov = resolveSheetByRole_(ss, "overview");
+    if (!ov) throw new Error("找不到《整體財務狀況》工作表");
+    const ovMap = resolveHeaderMap_(getSheetHeaderRow_(ov, 8), OVERVIEW_HEADER_SPECS_);
+    const maxR = Math.max(30, ov.getLastRow());
+    const titles = ov.getRange(1, ovMap.name + 1, maxR, 1).getDisplayValues();
+    let targetRow = null;
+    for (let i = 1; i < titles.length; i++) {
+      if (String(titles[i][0] || "").trim() === accountName) { targetRow = i + 1; break; }
+    }
+    if (!targetRow) throw new Error("找不到帳戶：" + accountName);
 
-  const valCol1 = ovMap.valueTwd + 1;
-  const existingFormula = ov.getRange(targetRow, valCol1).getFormula();
-  const fxMatch = existingFormula ? existingFormula.match(/GOOGLEFINANCE\(\s*"CURRENCY:([A-Z]{6})"\s*\)/i) : null;
-  if (fxMatch) {
-    ov.getRange(targetRow, valCol1).setFormula("=" + amount + " * GOOGLEFINANCE(\"CURRENCY:" + fxMatch[1].toUpperCase() + "\")");
-  } else if (accountName.indexOf("日圓") >= 0 || accountName.indexOf("日幣") >= 0 || accountName.toUpperCase().indexOf("JPY") >= 0) {
-    ov.getRange(targetRow, valCol1).setFormula("=" + amount + " * GOOGLEFINANCE(\"CURRENCY:JPYTWD\")");
-  } else if (accountName.indexOf("美金") >= 0 || accountName.indexOf("美元") >= 0 || accountName.toUpperCase().indexOf("USD") >= 0) {
-    ov.getRange(targetRow, valCol1).setFormula("=" + amount + " * GOOGLEFINANCE(\"CURRENCY:USDTWD\")");
-  } else {
-    ov.getRange(targetRow, valCol1).setValue(amount);
-  }
-  if (payload.updateNote && ovMap.note >= 0) {
-    ov.getRange(targetRow, ovMap.note + 1).setValue(String(payload.note || ""));
-  }
-  SpreadsheetApp.flush();
-  const fresh = getPortfolioPayload(tok);
-  fresh.ok = true;
-  fresh.message = "已更新「" + accountName + "」餘額！";
-  return fresh;
+    const valCol1 = ovMap.valueTwd + 1;
+    const existingFormula = ov.getRange(targetRow, valCol1).getFormula();
+    const fxMatch = existingFormula ? existingFormula.match(/GOOGLEFINANCE\(\s*"CURRENCY:([A-Z]{6})"\s*\)/i) : null;
+    if (fxMatch) {
+      ov.getRange(targetRow, valCol1).setFormula("=" + amount + " * GOOGLEFINANCE(\"CURRENCY:" + fxMatch[1].toUpperCase() + "\")");
+    } else if (accountName.indexOf("日圓") >= 0 || accountName.indexOf("日幣") >= 0 || accountName.toUpperCase().indexOf("JPY") >= 0) {
+      ov.getRange(targetRow, valCol1).setFormula("=" + amount + " * GOOGLEFINANCE(\"CURRENCY:JPYTWD\")");
+    } else if (accountName.indexOf("美金") >= 0 || accountName.indexOf("美元") >= 0 || accountName.toUpperCase().indexOf("USD") >= 0) {
+      ov.getRange(targetRow, valCol1).setFormula("=" + amount + " * GOOGLEFINANCE(\"CURRENCY:USDTWD\")");
+    } else {
+      ov.getRange(targetRow, valCol1).setValue(amount);
+    }
+    if (payload.updateNote && ovMap.note >= 0) {
+      ov.getRange(targetRow, ovMap.note + 1).setValue(sanitizeSheetText_(payload.note || ""));
+    }
+    SpreadsheetApp.flush();
+    const fresh = getPortfolioPayload(tok);
+    fresh.ok = true;
+    fresh.message = "已更新「" + accountName + "」餘額！";
+    return fresh;
+  });
 }
 
 function findHeaderColExplicit_(headerRow, aliases) {
@@ -1019,58 +1138,75 @@ function findHeaderColExplicit_(headerRow, aliases) {
 function updateInitialCost(payload, clientToken) {
   const tok = clientToken || (payload && payload._token);
   verifyAccess_(tok);
-  const ss = getTargetSpreadsheet_();
-  const ov = resolveSheetByRole_(ss, "overview");
-  if (!ov) throw new Error("找不到《整體財務狀況》工作表");
-  const holdingName = String(payload.holdingName || "").trim();
+  const holdingName = String((payload && payload.holdingName) || "").trim();
   if (!holdingName) throw new Error("請選擇資產項目");
-
-  const headerRow = getSheetHeaderRow_(ov, 12);
-  const ovMap = resolveHeaderMap_(headerRow, OVERVIEW_HEADER_SPECS_);
-  const rawQty = String(payload.initQty !== undefined ? payload.initQty : "").trim();
-  const rawCost = String(payload.initAvgCost !== undefined ? payload.initAvgCost : "").trim();
-  const qtyCell = rawQty === "" ? "" : Number(rawQty);
-  const costCell = (rawCost === "" || Number(rawCost) <= 0) ? "" : Number(Number(rawCost).toFixed(4));
-
-  const maxR = Math.max(45, ov.getLastRow());
-  const titles = ov.getRange(1, ovMap.name + 1, maxR, 1).getDisplayValues();
-  let targetRow = null;
-  for (let i = 1; i < titles.length; i++) {
-    if (String(titles[i][0] || "").trim() === holdingName) { targetRow = i + 1; break; }
+  const rawQty = String(payload && payload.initQty !== undefined && payload.initQty !== null ? payload.initQty : "").trim();
+  const rawCost = String(payload && payload.initAvgCost !== undefined && payload.initAvgCost !== null ? payload.initAvgCost : "").trim();
+  const qtyVal = rawQty === "" ? null : Number(rawQty);
+  const costVal = rawCost === "" ? null : Number(rawCost);
+  if (qtyVal !== null && (!isFinite(qtyVal) || qtyVal < 0)) {
+    throw new Error("期初未記錄股數必須為大於等於 0 的有效數字");
   }
-  if (!targetRow) throw new Error("找不到項目：" + holdingName);
+  if (costVal !== null && (!isFinite(costVal) || costVal < 0)) {
+    throw new Error("期初成本均價必須為大於等於 0 的有效數字");
+  }
+  const qtyCell = qtyVal === null ? "" : qtyVal;
+  const costCell = (costVal === null || costVal <= 0) ? "" : Number(costVal.toFixed(4));
 
-  let qtyColIdx = findHeaderColExplicit_(headerRow, ["期初未記錄股數", "期初股數", "期初數量", "Initial Shares"]);
-  let costColIdx = findHeaderColExplicit_(headerRow, ["期初成本均價", "期初均價", "期初成本", "Initial Cost", "Avg Cost"]);
+  return withScriptLock_(function () {
+    const ss = getTargetSpreadsheet_();
+    const ov = resolveSheetByRole_(ss, "overview");
+    if (!ov) throw new Error("找不到《整體財務狀況》工作表");
+    const headerRow = getSheetHeaderRow_(ov, 12);
+    const ovMap = resolveHeaderMap_(headerRow, OVERVIEW_HEADER_SPECS_);
 
-  if (qtyColIdx < 0 || costColIdx < 0) {
-    const gOccupied = String(headerRow[6] || "").trim() !== "" && qtyColIdx !== 6 && costColIdx !== 6;
-    const hOccupied = String(headerRow[7] || "").trim() !== "" && qtyColIdx !== 7 && costColIdx !== 7;
-    let baseIdx = 6;
-    if (gOccupied || hOccupied) {
-      baseIdx = headerRow.length;
-      while (baseIdx > 0 && String(headerRow[baseIdx - 1] || "").trim() === "") baseIdx--;
-      if (baseIdx < 6) baseIdx = 6;
+    const maxR = Math.max(45, ov.getLastRow());
+    const titles = ov.getRange(1, ovMap.name + 1, maxR, 1).getDisplayValues();
+    let targetRow = null;
+    for (let i = 1; i < titles.length; i++) {
+      if (String(titles[i][0] || "").trim() === holdingName) { targetRow = i + 1; break; }
     }
-    if (qtyColIdx < 0) qtyColIdx = baseIdx;
-    if (costColIdx < 0) costColIdx = (qtyColIdx === baseIdx) ? (baseIdx + 1) : (baseIdx + 1);
-    if (costColIdx === qtyColIdx) costColIdx = qtyColIdx + 1;
-  }
+    if (!targetRow) throw new Error("找不到項目：" + holdingName);
 
-  ov.getRange(1, qtyColIdx + 1).setValue("期初未記錄股數");
-  ov.getRange(1, costColIdx + 1).setValue("期初成本均價");
-  ov.getRange(targetRow, qtyColIdx + 1).setValue(qtyCell);
-  ov.getRange(targetRow, costColIdx + 1).setValue(costCell);
-  SpreadsheetApp.flush();
+    let qtyColIdx = findHeaderColExplicit_(headerRow, OVERVIEW_HEADER_SPECS_[0].aliases);
+    let costColIdx = findHeaderColExplicit_(headerRow, OVERVIEW_HEADER_SPECS_[1].aliases);
+    let writeQtyHeader = false;
+    let writeCostHeader = false;
 
-  const qtyL = colIdxToLetter_(qtyColIdx);
-  const costL = colIdxToLetter_(costColIdx);
-  const fresh = getPortfolioPayload(tok);
-  fresh.ok = true;
-  fresh.message = costCell === ""
-    ? ("已清除「" + holdingName + "」期初成本設定！")
-    : ("已儲存「" + holdingName + "」期初成本均價至《整體財務狀況》" + qtyL + targetRow + ":" + costL + targetRow + "！");
-  return fresh;
+    if (qtyColIdx < 0 || costColIdx < 0) {
+      const gOccupied = String(headerRow[6] || "").trim() !== "" && qtyColIdx !== 6 && costColIdx !== 6;
+      const hOccupied = String(headerRow[7] || "").trim() !== "" && qtyColIdx !== 7 && costColIdx !== 7;
+      let nextFree = headerRow.length;
+      while (nextFree > 0 && String(headerRow[nextFree - 1] || "").trim() === "") nextFree--;
+      if (nextFree < 6) nextFree = 6;
+
+      if (qtyColIdx < 0) {
+        qtyColIdx = (!gOccupied && costColIdx !== 6) ? 6 : nextFree;
+        if (qtyColIdx >= nextFree) nextFree = qtyColIdx + 1;
+        writeQtyHeader = String(headerRow[qtyColIdx] || "").trim() === "";
+      }
+      if (costColIdx < 0) {
+        costColIdx = (!hOccupied && qtyColIdx !== 7) ? 7 : nextFree;
+        if (costColIdx === qtyColIdx) costColIdx = qtyColIdx + 1;
+        writeCostHeader = String(headerRow[costColIdx] || "").trim() === "";
+      }
+    }
+
+    if (writeQtyHeader) ov.getRange(1, qtyColIdx + 1).setValue("期初未記錄股數");
+    if (writeCostHeader) ov.getRange(1, costColIdx + 1).setValue("期初成本均價");
+    ov.getRange(targetRow, qtyColIdx + 1).setValue(qtyCell);
+    ov.getRange(targetRow, costColIdx + 1).setValue(costCell);
+    SpreadsheetApp.flush();
+
+    const qtyL = colIdxToLetter_(qtyColIdx);
+    const costL = colIdxToLetter_(costColIdx);
+    const fresh = getPortfolioPayload(tok);
+    fresh.ok = true;
+    fresh.message = costCell === ""
+      ? ("已清除「" + holdingName + "」期初成本設定！")
+      : ("已儲存「" + holdingName + "」期初成本均價至《整體財務狀況》" + qtyL + targetRow + ":" + costL + targetRow + "！");
+    return fresh;
+  });
 }
 
 /* ==================== Cloud Monthly Report Engine ==================== */
@@ -1082,7 +1218,29 @@ function parseNum_(s) {
   return isNaN(v) ? 0 : v;
 }
 
+function normalizeSideLabel_(raw) {
+  const s = String(raw === null || raw === undefined ? "" : raw).trim();
+  const u = s.toUpperCase();
+  if (s === "買入" || s === "買進" || u === "BUY") return "買入";
+  if (s === "賣出" || u === "SELL") return "賣出";
+  return s;
+}
+
+function normDateIso_(dateStr) {
+  if (!dateStr) return "";
+  const cleaned = String(dateStr).trim().split(/[T\s]/)[0];
+  const parts = cleaned.replace(/-/g, "/").split("/");
+  if (parts.length < 3) return "";
+  const y = Number(parts[0]);
+  const m = Number(parts[1]);
+  const d = Number(parts[2]);
+  if (!isFinite(y) || !isFinite(m) || !isFinite(d) || m < 1 || m > 12 || d < 1 || d > 31) return "";
+  return y + "-" + (m < 10 ? "0" + m : String(m)) + "-" + (d < 10 ? "0" + d : String(d));
+}
+
 function normYm_(dateStr) {
+  const iso = normDateIso_(dateStr);
+  if (iso) return iso.slice(0, 7);
   if (!dateStr) return "";
   const parts = String(dateStr).trim().replace(/-/g, "/").split("/");
   if (parts.length < 2) return "";
@@ -1116,7 +1274,7 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
     else if (k === "資產槓桿比") levRatio = parseNum_(r[ovMap.qty]) || 1.0;
   });
 
-  // Historical Net Worth in targetYm
+  // Historical Net Worth in targetYm (sorted chronologically ascending)
   const histSh = resolveSheetByRole_(ss, "history");
   const histAll = histSh ? histSh.getDataRange().getDisplayValues() : [];
   const histMap = resolveHeaderMap_(histAll[0] || [], HISTORY_HEADER_SPECS_);
@@ -1126,7 +1284,20 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
     const dt = r[histMap.date];
     if (!dt || r[histMap.tw] === "#N/A" || r[histMap.us] === "#N/A" || r[histMap.total] === "#N/A") return;
     const tot = parseNum_(r[histMap.total]);
-    if (tot > 0) validHist.push({ date: String(dt).trim(), ym: normYm_(dt), tot: tot });
+    const dateIso = normDateIso_(dt);
+    if (tot > 0 && dateIso) {
+      validHist.push({
+        date: String(dt).trim(),
+        dateIso: dateIso,
+        ym: dateIso.slice(0, 7),
+        tw: parseNum_(r[histMap.tw]),
+        us: parseNum_(r[histMap.us]),
+        tot: tot
+      });
+    }
+  });
+  validHist.sort(function (a, b) {
+    return a.dateIso < b.dateIso ? -1 : (a.dateIso > b.dateIso ? 1 : 0);
   });
 
   const monthPts = validHist.filter(function (p) { return p.ym === targetYm; });
@@ -1134,10 +1305,16 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
   for (let i = 0; i < validHist.length; i++) {
     if (validHist[i].ym < targetYm) prevEndVal = validHist[i].tot;
   }
+  const endPt = monthPts.length ? monthPts[monthPts.length - 1] : null;
   const startVal = prevEndVal !== null ? prevEndVal : (monthPts.length ? monthPts[0].tot : totalAssets);
-  const endVal = monthPts.length ? monthPts[monthPts.length - 1].tot : totalAssets;
+  const endVal = endPt ? endPt.tot : totalAssets;
   const deltaVal = endVal - startVal;
   const deltaPct = startVal > 0 ? (deltaVal / startVal) * 100 : 0;
+
+  const snapTw = endPt ? endPt.tw : twTotal;
+  const snapUs = endPt ? endPt.us : usTotal;
+  const snapCash = endPt ? Math.max(0, endPt.tot - endPt.tw - endPt.us) : cashTotal;
+  const snapTot = endVal > 0 ? endVal : (totalAssets > 0 ? totalAssets : 1);
 
   let peakAll = endVal;
   validHist.forEach(function (p) { if (p.ym <= targetYm && p.tot > peakAll) peakAll = p.tot; });
@@ -1159,29 +1336,34 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
   twRows.forEach(function (r) {
     const dt = r[twMap.date], sym = r[twMap.ticker];
     if (!dt || !sym) return;
-    const kind = r[twMap.kind], pxStr = r[twMap.price], qtyVal = r[twMap.shares], side = r[twMap.side];
+    const kind = r[twMap.kind], pxStr = r[twMap.price], qtyVal = r[twMap.shares];
+    const side = normalizeSideLabel_(r[twMap.side]);
     if (String(kind) === "定期定額" && String(pxStr || "").trim() === "") pendingDcaCount++;
     if (normYm_(dt) !== targetYm || parseNum_(qtyVal) <= 0) return;
     const amt = parseNum_(r[twMap.amount]);
     if (side === "買入") twBuyTwd += amt; else twSellTwd += amt;
-    monthTrades.push({ date: dt, mkt: "台股", side: side, sym: sym, qty: qtyVal, amtStr: fmtTwd_(amt, false) });
+    monthTrades.push({ date: dt, dateIso: normDateIso_(dt), mkt: "台股", side: side, sym: sym, qty: qtyVal, amtStr: fmtTwd_(amt, false) });
   });
 
   usRows.forEach(function (r) {
     const dt = r[usMap.date], sym = r[usMap.ticker], qtyRaw = r[usMap.shares];
     if (!dt || !sym || normYm_(dt) !== targetYm || parseNum_(qtyRaw) <= 0) return;
-    const px = parseNum_(r[usMap.price]), qty = parseNum_(qtyRaw), side = r[usMap.side];
+    const px = parseNum_(r[usMap.price]), qty = parseNum_(qtyRaw);
+    const side = normalizeSideLabel_(r[usMap.side]);
     const usd = px > 0 ? px * qty : parseNum_(r[usMap.amount]);
     if (side === "買入") usBuyUsd += usd; else usSellUsd += usd;
-    monthTrades.push({ date: dt, mkt: "美股", side: side, sym: sym, qty: qtyRaw, amtStr: "USD $" + usd.toFixed(2) });
+    monthTrades.push({ date: dt, dateIso: normDateIso_(dt), mkt: "美股", side: side, sym: sym, qty: qtyRaw, amtStr: "USD $" + usd.toFixed(2) });
+  });
+  monthTrades.sort(function (a, b) {
+    return a.dateIso < b.dateIso ? -1 : (a.dateIso > b.dateIso ? 1 : 0);
   });
 
   // Check next month's RSU vestings (optional)
   const ymParts = String(targetYm || "").split("-");
   let nextYm = "";
   if (ymParts.length === 2) {
-    const nd = new Date(Number(ymParts[0]), Number(ymParts[1]), 1);
-    nextYm = nd.getFullYear() + "-" + (nd.getMonth() + 1 < 10 ? "0" + (nd.getMonth() + 1) : String(nd.getMonth() + 1));
+    const nd = new Date(Date.UTC(Number(ymParts[0]), Number(ymParts[1]), 1));
+    nextYm = nd.getUTCFullYear() + "-" + (nd.getUTCMonth() + 1 < 10 ? "0" + (nd.getUTCMonth() + 1) : String(nd.getUTCMonth() + 1));
   }
   const rsuSh = resolveSheetByRole_(ss, "rsu");
   const rsuAll = rsuSh ? rsuSh.getDataRange().getDisplayValues() : [];
@@ -1195,7 +1377,7 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
     }
   });
 
-  const safeTot = totalAssets > 0 ? totalAssets : 1;
+  const safeTot = snapTot;
   const safeTitle = escapeHtml_(title);
   const safeSheetUrl = escapeHtml_(sheetUrl);
   const safeTargetYm = escapeHtml_(targetYm);
@@ -1236,11 +1418,11 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
           "</td>" +
         "</tr></table>" +
 
-        "<h3 style='font-size:15px;margin:18px 0 8px;'>1. 最新三大資產配置結構</h3>" +
+        "<h3 style='font-size:15px;margin:18px 0 8px;'>1. " + safeTargetYm + " 三大資產配置結構快照</h3>" +
         "<div style='font-size:13.5px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;line-height:1.8;'>" +
-          "• <b>台股部位</b>：" + fmtTwd_(twTotal, false) + "（<b>" + ((twTotal / safeTot) * 100).toFixed(1) + "%</b>）<br/>" +
-          "• <b>美股部位</b>：" + fmtTwd_(usTotal, false) + "（<b>" + ((usTotal / safeTot) * 100).toFixed(1) + "%</b>）<br/>" +
-          "• <b>現金與外幣部位</b>：" + fmtTwd_(cashTotal, false) + "（<b>" + ((cashTotal / safeTot) * 100).toFixed(1) + "%</b>）" +
+          "• <b>台股部位</b>：" + fmtTwd_(snapTw, false) + "（<b>" + ((snapTw / safeTot) * 100).toFixed(1) + "%</b>）<br/>" +
+          "• <b>美股部位</b>：" + fmtTwd_(snapUs, false) + "（<b>" + ((snapUs / safeTot) * 100).toFixed(1) + "%</b>）<br/>" +
+          "• <b>現金與外幣部位</b>：" + fmtTwd_(snapCash, false) + "（<b>" + ((snapCash / safeTot) * 100).toFixed(1) + "%</b>）" +
         "</div>" +
 
         "<h3 style='font-size:15px;margin:18px 0 8px;'>2. " + safeTargetYm + " 買賣交易明細（共 " + monthTrades.length + " 筆）</h3>" +
@@ -1277,24 +1459,21 @@ function buildStandaloneMonthlyReport_(ss, targetYm) {
 function sendMonthlyReportNow(payload, clientToken) {
   verifyAccess_(clientToken || (payload && payload._token));
   const ss = getTargetSpreadsheet_();
-  const email = String((payload && payload.email) || "").trim();
-  if (!email || email.indexOf("@") < 1) {
-    throw new Error("請輸入有效的收件 Email 信箱");
-  }
+  const email = validateEmailStrict_(payload && payload.email);
+  checkAndIncrementEmailRateLimit_();
   PropertiesService.getScriptProperties().setProperty("REPORT_EMAIL", email);
   PropertiesService.getUserProperties().setProperty("REPORT_EMAIL", email);
 
   const now = new Date();
   const defaultYm = Utilities.formatDate(now, Session.getScriptTimeZone() || "Asia/Taipei", "yyyy-MM");
-  const ym = String((payload && payload.yearMonth) || defaultYm);
+  const rawYm = String((payload && payload.yearMonth) || "").trim();
+  const ym = /^\d{4}-\d{2}$/.test(rawYm) ? rawYm : defaultYm;
   const rep = buildStandaloneMonthlyReport_(ss, ym);
-  const subject = (payload && payload.subject) ? String(payload.subject) : rep.subject;
-  const htmlBody = (payload && payload.htmlBody) ? String(payload.htmlBody) : rep.html;
 
   MailApp.sendEmail({
     to: email,
-    subject: subject,
-    htmlBody: htmlBody
+    subject: rep.subject,
+    htmlBody: rep.html
   });
 
   return {
@@ -1307,9 +1486,12 @@ function sendMonthlyReportNow(payload, clientToken) {
 function setMonthlyReportSchedule(payload, clientToken) {
   verifyAccess_(clientToken || (payload && payload._token));
   const enabled = Boolean(payload && payload.enabled);
-  const email = String((payload && payload.email) || "").trim();
-  if (enabled && (!email || email.indexOf("@") < 1)) {
-    throw new Error("啟用每月自動寄信前，請先填寫收件 Email 信箱");
+  const rawEmail = payload && payload.email !== undefined && payload.email !== null ? String(payload.email) : "";
+  let email = "";
+  if (enabled) {
+    email = validateEmailStrict_(rawEmail);
+  } else if (rawEmail.trim()) {
+    email = validateEmailStrict_(rawEmail);
   }
   if (email) {
     PropertiesService.getScriptProperties().setProperty("REPORT_EMAIL", email);
@@ -1364,7 +1546,8 @@ function sendQuickReportFromMenu() {
     SpreadsheetApp.getUi().alert("請先開啟「📊 財務儀表板 → 📬 自動財務月報」分頁設定收件信箱！");
     return;
   }
-  const res = sendMonthlyReportNow({ email: cfg.email });
+  const modalNonce = issueModalNonce_();
+  const res = sendMonthlyReportNow({ email: cfg.email }, modalNonce);
   SpreadsheetApp.getUi().alert(res.message);
 }
 
@@ -1487,57 +1670,59 @@ function initializeStandardWorkbook() {
 }
 
 function recordDailyHistorySnapshot() {
-  const ss = getTargetSpreadsheet_();
-  const ovSh = resolveSheetByRole_(ss, "overview");
-  const histSh = resolveSheetByRole_(ss, "history");
-  if (!ovSh || !histSh) return { ok: false, skipped: "missing_sheet" };
+  return withScriptLock_(function () {
+    const ss = getTargetSpreadsheet_();
+    const ovSh = resolveSheetByRole_(ss, "overview");
+    const histSh = resolveSheetByRole_(ss, "history");
+    if (!ovSh || !histSh) return { ok: false, skipped: "missing_sheet" };
 
-  const ovVals = ovSh.getDataRange().getDisplayValues();
-  const ovMap = resolveHeaderMap_(ovVals[0] || [], OVERVIEW_HEADER_SPECS_);
-  let twRaw = "", usRaw = "", totRaw = "";
-  ovVals.slice(1).forEach(function (r) {
-    const title = String(r[ovMap.name] || "").trim();
-    if (title === "台股部位資產") twRaw = String(r[ovMap.valueTwd] || "").trim();
-    else if (title === "美股部位資產") usRaw = String(r[ovMap.valueTwd] || "").trim();
-    else if (title === "當前總資產") totRaw = String(r[ovMap.valueTwd] || "").trim();
-  });
+    const ovVals = ovSh.getDataRange().getDisplayValues();
+    const ovMap = resolveHeaderMap_(ovVals[0] || [], OVERVIEW_HEADER_SPECS_);
+    let twRaw = "", usRaw = "", totRaw = "";
+    ovVals.slice(1).forEach(function (r) {
+      const title = String(r[ovMap.name] || "").trim();
+      if (title === "台股部位資產") twRaw = String(r[ovMap.valueTwd] || "").trim();
+      else if (title === "美股部位資產") usRaw = String(r[ovMap.valueTwd] || "").trim();
+      else if (title === "當前總資產") totRaw = String(r[ovMap.valueTwd] || "").trim();
+    });
 
-  if (twRaw === "#N/A" || usRaw === "#N/A" || totRaw === "#N/A") {
-    return { ok: false, skipped: "na_formula_value" };
-  }
-  const twVal = Math.round(parseNum_(twRaw));
-  const usVal = Math.round(parseNum_(usRaw));
-  const totVal = Math.round(parseNum_(totRaw));
-  if (totVal <= 0) return { ok: false, skipped: "zero_total" };
+    if (twRaw === "#N/A" || usRaw === "#N/A" || totRaw === "#N/A") {
+      return { ok: false, skipped: "na_formula_value" };
+    }
+    const twVal = Math.round(parseNum_(twRaw));
+    const usVal = Math.round(parseNum_(usRaw));
+    const totVal = Math.round(parseNum_(totRaw));
+    if (totVal <= 0) return { ok: false, skipped: "zero_total" };
 
-  const histAll = histSh.getDataRange().getDisplayValues();
-  const histMap = resolveHeaderMap_(histAll[0] || [], HISTORY_HEADER_SPECS_);
-  const tz = Session.getScriptTimeZone() || "Asia/Taipei";
-  const todayParts = Utilities.formatDate(new Date(), tz, "yyyy/M/d");
-  const todayIso = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
+    const histAll = histSh.getDataRange().getDisplayValues();
+    const histMap = resolveHeaderMap_(histAll[0] || [], HISTORY_HEADER_SPECS_);
+    const tz = Session.getScriptTimeZone() || "Asia/Taipei";
+    const todayParts = Utilities.formatDate(new Date(), tz, "yyyy/M/d");
+    const todayIso = Utilities.formatDate(new Date(), tz, "yyyy-MM-dd");
 
-  let targetRow = null;
-  for (let i = 1; i < histAll.length; i++) {
-    const rawD = String(histAll[i][histMap.date] || "").trim().replace(/-/g, "/");
-    if (!rawD) continue;
-    const pts = rawD.split("/");
-    if (pts.length >= 3) {
-      const iso = Number(pts[0]) + "-" + (Number(pts[1]) < 10 ? "0" + Number(pts[1]) : pts[1]) + "-" + (Number(pts[2]) < 10 ? "0" + Number(pts[2]) : pts[2]);
-      if (iso === todayIso) {
-        targetRow = i + 1;
-        break;
+    let targetRow = null;
+    for (let i = 1; i < histAll.length; i++) {
+      const rawD = String(histAll[i][histMap.date] || "").trim().replace(/-/g, "/");
+      if (!rawD) continue;
+      const pts = rawD.split("/");
+      if (pts.length >= 3) {
+        const iso = Number(pts[0]) + "-" + (Number(pts[1]) < 10 ? "0" + Number(pts[1]) : pts[1]) + "-" + (Number(pts[2]) < 10 ? "0" + Number(pts[2]) : pts[2]);
+        if (iso === todayIso) {
+          targetRow = i + 1;
+          break;
+        }
       }
     }
-  }
-  if (!targetRow) targetRow = findNextAppendRow_(histSh, histMap.date);
+    if (!targetRow) targetRow = findNextAppendRow_(histSh, histMap.date);
 
-  writeRowByColMap_(histSh, targetRow, [
-    { colIdx: histMap.date, value: todayParts },
-    { colIdx: histMap.tw, value: twVal },
-    { colIdx: histMap.us, value: usVal },
-    { colIdx: histMap.total, value: totVal }
-  ]);
-  return { ok: true, date: todayParts, total: totVal, row: targetRow };
+    writeRowByColMap_(histSh, targetRow, [
+      { colIdx: histMap.date, value: todayParts },
+      { colIdx: histMap.tw, value: twVal },
+      { colIdx: histMap.us, value: usVal },
+      { colIdx: histMap.total, value: totVal }
+    ]);
+    return { ok: true, date: todayParts, total: totVal, row: targetRow };
+  });
 }
 
 function toggleDailyHistoryTrigger() {
